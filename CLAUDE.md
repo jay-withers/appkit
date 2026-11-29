@@ -117,3 +117,11 @@ this template gets GitHub's defaults until it's added to `var.repos` in
 `terraform/terraform.tfvars` and applied — that Terraform root module is now
 the single source of truth for these settings across every jay-withers repo,
 this template included.
+
+## Decisions not to re-litigate
+
+Changes considered and declined, one line each: what, why not, and what
+would change the answer. Reviews read this first, so they don't propose
+them again.
+
+- None yet.
