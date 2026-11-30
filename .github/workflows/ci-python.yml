@@ -14,7 +14,7 @@ jobs:
   test:
     # Not path filtered: a required check skipped by a path filter never
     # reports, which blocks a pull request rather than passing it.
-    uses: jay-withers/workflows/.github/workflows/python.yml@0aed9425776b2615b4c1b0ca17084d412752d331 # v1.40.1
+    uses: jay-withers/workflows/.github/workflows/python.yml@73c1fb3b11b7b4dbe0be97826911b69484a5b1c4 # v1.41.1
     with:
       working-directory: .
       # mise.toml's python, which python.yml runs; it must stay the apps'
