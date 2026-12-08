@@ -9,3 +9,5 @@ uv = "0.13.12"
 pre-commit = "4.7.0"
 # actionlint lints workflow run: blocks with it, and silently skips them without it.
 shellcheck = "0.12.0"
+# lints Dockerfiles in pre-commit, without Docker.
+hadolint = "2.15.1"
