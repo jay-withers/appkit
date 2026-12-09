@@ -21,11 +21,21 @@ class _FakeSecretManager:
     built: ClassVar[list[_FakeSecretManager]] = []
     secrets: ClassVar[dict[str, bytes]] = {}
     raises: ClassVar[Exception | None] = None
+    init_raises: ClassVar[Exception | None] = None
 
     def __init__(self, **kwargs: object) -> None:
+        if self.init_raises is not None:
+            raise self.init_raises
         self.kwargs = kwargs
         self.requested: list[str] = []
+        self.closed = False
         _FakeSecretManager.built.append(self)
+
+    def __enter__(self) -> _FakeSecretManager:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.closed = True
 
     def access_secret_version(self, *, name: str) -> SimpleNamespace:
         self.requested.append(name)
@@ -50,9 +60,14 @@ def manager(monkeypatch):
     monkeypatch.setattr(
         _FakeSecretManager,
         "secrets",
-        {_version("APP-PASSCODE"): b"from-secret-manager", _version("EMPTY"): b""},
+        {
+            _version("APP-PASSCODE"): b"from-secret-manager",
+            _version("EMPTY"): b"",
+            _version("LATIN-1"): b"caf\xe9",
+        },
     )
     monkeypatch.setattr(_FakeSecretManager, "raises", None)
+    monkeypatch.setattr(_FakeSecretManager, "init_raises", None)
     return _FakeSecretManager.built
 
 
@@ -75,7 +90,9 @@ def test_a_secret_comes_from_dotenv_when_the_environment_is_silent(manager, tmp_
 
 
 def test_a_missing_secret_with_no_project_says_what_to_do(manager):
-    with pytest.raises(RuntimeError, match=r"\$APP_PASSCODE.*gcloud secrets"):
+    with pytest.raises(
+        RuntimeError, match=r"\$APP_PASSCODE.*gcloud secrets create APP-PASSCODE --data-file=-"
+    ):
         resolve("APP-PASSCODE", project="")
     assert manager == []
 
@@ -115,17 +132,41 @@ def test_an_optional_secret_in_secret_manager_is_returned(manager):
     assert resolve_optional("APP-PASSCODE", project=PROJECT) == "from-secret-manager"
 
 
+def test_missing_credentials_are_not_reported_as_an_absent_secret(manager, monkeypatch):
+    """The real client looks its credentials up as it is built, so that is where it fails."""
+    monkeypatch.setattr(
+        _FakeSecretManager, "init_raises", DefaultCredentialsError("no default credentials")
+    )
+    with pytest.raises(DefaultCredentialsError):
+        resolve_optional("APP-PASSCODE", project=PROJECT)
+
+
 @pytest.mark.parametrize(
     "fault",
     [
-        DefaultCredentialsError("no application default credentials"),
         PermissionDenied("the service account lacks secretAccessor"),
         ServiceUnavailable("secretmanager.googleapis.com unreachable"),
     ],
-    ids=["no-credentials", "permission-denied", "unavailable"],
+    ids=["permission-denied", "unavailable"],
 )
 def test_an_auth_or_network_fault_is_not_reported_as_an_absent_secret(manager, monkeypatch, fault):
-    """ "Not there" returns None; "cannot ask" is a fault and raises."""
+    """ "Not there" returns None; "cannot ask" is a fault and raises. With accessor granted
+    per secret, a secret with no container is PermissionDenied, and that raises too."""
     monkeypatch.setattr(_FakeSecretManager, "raises", fault)
     with pytest.raises(type(fault)):
         resolve_optional("APP-PASSCODE", project=PROJECT)
+
+
+def test_the_client_is_closed_after_each_lookup(manager):
+    """An unclosed client leaks its gRPC channel on every resolve."""
+    resolve("APP-PASSCODE", project=PROJECT)
+    assert resolve_optional("NOT-THERE", project=PROJECT) is None
+    assert [client.closed for client in manager] == [True, True]
+
+
+def test_a_payload_that_is_not_utf8_names_the_secret_but_not_the_value(manager):
+    with pytest.raises(RuntimeError, match="LATIN-1 is not UTF-8") as raised:
+        resolve("LATIN-1", project=PROJECT)
+    assert "caf" not in str(raised.value)
+    # UnicodeDecodeError quotes the offending byte, so it must not ride along as the cause.
+    assert raised.value.__suppress_context__
