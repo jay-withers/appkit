@@ -1,9 +1,4 @@
-"""The nightly encrypted copy to R2 (backup.py), and its proof that it restores.
-
-R2 is an in-memory fake with the four S3 calls the job makes. The age keys are
-real, so a test that passes here has actually encrypted and decrypted. The
-documents are a dict standing in for an app's store.
-"""
+"""The nightly encrypted copy to R2 (backup.py), and its proof that it restores."""
 
 from __future__ import annotations
 

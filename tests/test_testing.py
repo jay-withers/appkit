@@ -139,8 +139,7 @@ def base_url() -> Iterator[str]:
         "--port",
         "{port}",
     ]
-    # Started before conftest's per-test `isolated` clears these, so dropped
-    # here: a developer's CSP_FORM_ACTION would otherwise block POST /login.
+    # A developer's CSP_FORM_ACTION would otherwise block POST /login.
     cleared: dict[str, str | None] = {
         name: None
         for name in ("KEY_VAULT_URI", "AZURE_CLIENT_ID", "AZURE_KEYVAULT_TOKEN", "CSP_FORM_ACTION")

@@ -1,26 +1,4 @@
-"""Browser-test helpers: run the real app, sign in, and catch console errors.
-
-For each app's `tests/e2e/`, with pytest-playwright (the `e2e` extra). The
-unit suites test routes through `TestClient`; these drive Chromium against the
-app served by uvicorn, so they catch what only a browser sees: a template that
-renders but breaks in the page, a script the CSP blocks for a missing nonce, a
-cookie a browser refuses.
-
-pytest reads `pytest_plugins` only from the top-level conftest, so this is
-plain functions rather than a plugin. An app's `tests/e2e/conftest.py` wires
-them into fixtures, overriding pytest-playwright's own:
-
-    @pytest.fixture(scope="session")
-    def browser_type(browser_type):  # checked before anything launches
-        testing.require_browser(browser_type)
-        return browser_type
-
-    @pytest.fixture(scope="session")
-    def base_url():
-        argv = [testing.console_script("gymlog"), "serve", "--port", "{port}"]
-        with testing.live_server(argv, env={"KEY_VAULT_URI": None, ...}) as url:
-            yield url
-"""
+"""Browser-test helpers: run the real app, sign in, and catch console errors."""
 
 from __future__ import annotations
 
@@ -43,10 +21,7 @@ from typing import IO, TYPE_CHECKING
 if TYPE_CHECKING:
     from playwright.sync_api import BrowserType, ConsoleMessage, Page
 
-# Bound to the loopback address and reached by IP rather than `localhost`,
-# which can resolve to ::1 first while the server listens on IPv4 only.
-# Chromium treats 127.0.0.1 as a secure context, so the apps' `Secure` session
-# cookie is kept over plain http here, as it is over https in Azure.
+# By IP: `localhost` can resolve to ::1 first. Chromium keeps `Secure` cookies here.
 HOST = "127.0.0.1"
 
 
@@ -59,11 +34,7 @@ def free_port() -> int:
 
 
 def console_script(name: str) -> str:
-    """The path of a console script installed in the running interpreter's venv.
-
-    Not `uv run <name>`: the test is already inside the venv, and a second uv
-    resolution could pick a different environment.
-    """
+    """The path of a console script installed in the running interpreter's venv."""
     return str(Path(sys.executable).with_name(name))
 
 
@@ -75,20 +46,7 @@ def live_server(
     health_path: str = "/healthz",
     timeout: float = 30.0,
 ) -> Iterator[str]:
-    """Run the app in a subprocess on a free port and yield its base URL.
-
-    `{port}` and `{host}` in `argv` are filled in. `env` is laid over the
-    current environment, and a `None` value removes that variable: a session
-    server starts before any function-scoped fixture clears the environment,
-    so it must be told what to drop. Ready means `health_path` answers 200; if
-    the process exits or `timeout` passes first, this raises with the server's
-    output, so a crash at import reads as the crash rather than as a refused
-    connection.
-
-    The server runs in a session of its own, and the whole process group is
-    stopped (SIGTERM, then SIGKILL) when the block exits, so a reloader's or a
-    wrapper's child can't outlive it holding the port.
-    """
+    """Run the app in a subprocess on a free port and yield its base URL."""
     port = free_port()
     command = [part.format(port=port, host=HOST) for part in argv]
     base_url = f"http://{HOST}:{port}"
@@ -98,8 +56,7 @@ def live_server(
             merged.pop(name, None)
         else:
             merged[name] = value
-    # Output goes to a file, so Python would block-buffer it, and a server that
-    # is up but unhealthy would show no output in the timeout error.
+    # Output goes to a file, so it would otherwise be block-buffered.
     merged.setdefault("PYTHONUNBUFFERED", "1")
 
     with tempfile.TemporaryFile(mode="w+") as output:
@@ -120,11 +77,7 @@ def live_server(
 
 
 def _stop(process: subprocess.Popen[str]) -> None:
-    """SIGTERM the server's process group, then SIGKILL whatever is left of it.
-
-    The SIGKILL goes to the group even when the server exited cleanly, to sweep
-    a child it left behind; a group with nobody left in it is not an error.
-    """
+    """SIGTERM the server's process group, then SIGKILL whatever is left of it."""
     with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGTERM)
     with contextlib.suppress(subprocess.TimeoutExpired):
@@ -134,8 +87,7 @@ def _stop(process: subprocess.Popen[str]) -> None:
     process.wait()
 
 
-# Never through a proxy: urllib honours http_proxy, and a loopback probe sent
-# to one fails although the app is up.
+# Never through a proxy: urllib honours http_proxy.
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -169,13 +121,7 @@ def _tail(output: IO[str], lines: int = 40) -> str:
 
 
 def require_browser(browser_type: BrowserType) -> None:
-    """Skip when Chromium can't start here, but fail under CI.
-
-    A developer without `playwright install chromium` gets a skip that says how
-    to get it. Under CI (the `CI` variable GitHub Actions sets) the browser is
-    installed by the workflow, so a browser that can't start is a broken
-    install, and passing it as skipped would hide every browser test.
-    """
+    """Skip when Chromium can't start here, but fail under CI."""
     import pytest
     from playwright.sync_api import Error
 
@@ -198,12 +144,7 @@ def _cause(error: str) -> str:
 
 
 def watch_console(page: Page) -> list[str]:
-    """Collect the page's console errors and uncaught exceptions into a list.
-
-    A CSP violation is a console error ("Refused to execute inline script..."),
-    so asserting the list is empty after a journey catches a script or style
-    that lost its nonce, which no TestClient test can see.
-    """
+    """Collect the page's console errors and uncaught exceptions into a list."""
     errors: list[str] = []
 
     def on_console(message: ConsoleMessage) -> None:
@@ -216,12 +157,7 @@ def watch_console(page: Page) -> list[str]:
 
 
 def log_in(page: Page, passcode: str, *, login_path: str = "/login") -> None:
-    """Sign in through the app's own login form (appkit.passcode's gate).
-
-    `login_path` is the gate's. Relative to the page context's base URL. Waits
-    until the browser has left the login page, so a rejected passcode fails
-    here, at the step that broke.
-    """
+    """Sign in through the app's own login form (appkit.passcode's gate)."""
     page.goto(login_path)
     page.fill('input[name="passcode"]', passcode)
     page.click(f'form[action="{login_path}"] [type="submit"]')

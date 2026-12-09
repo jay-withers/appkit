@@ -1,27 +1,4 @@
-"""The web app manifest that lets a phone install an app to its home screen.
-
-Was written out by hand in career, finances and gym-log; this
-is now the one shape. An app serves `build(...)` from a public
-`/manifest.json` (a fresh install starts on the login page, before any cookie
-exists).
-
-**Every app opens on its home page.** `start_url` is `/` unless an app passes
-another, so an exception is an argument a reviewer can see. gym-log once
-opened its installed app on one section (`/strength`) after it grew a home
-page, and that choice sat in a docstring, the README and a test without ever
-being put to its owner.
-
-**`id` is always `/`.** It pins the installed app's identity apart from
-`start_url`, so moving the start page updates the installed app rather than
-counting as a different one. Chrome derives a missing `id` from `start_url`,
-so an app that had no `id` and started at `/` keeps the same identity.
-
-`display: standalone` drops the browser bar, which is the point of
-installing. Android builds the installed app from a raster icon, so
-`png_icons` names the three PNGs every app renders: 192 and 512 for any
-purpose, and a maskable 512 whose glyph sits inside the middle 80% the
-launcher may crop to.
-"""
+"""The web app manifest that lets a phone install an app to its home screen."""
 
 from __future__ import annotations
 
@@ -63,11 +40,7 @@ def build(
     icons: Iterable[dict[str, str]],
     start_url: str = "/",
 ) -> dict[str, Any]:
-    """The manifest as a dict, ready to return from a FastAPI route.
-
-    `colour` is both the splash background and the theme (the status bar),
-    which every app keeps the same as its page background.
-    """
+    """The manifest as a dict, ready to return from a FastAPI route."""
     _require_local_path("start_url", start_url)
     return {
         "id": "/",
@@ -78,6 +51,5 @@ def build(
         "display": "standalone",
         "background_color": colour,
         "theme_color": colour,
-        # Copies, so editing the result never reaches the caller's icon list.
         "icons": [dict(icon) for icon in icons],
     }

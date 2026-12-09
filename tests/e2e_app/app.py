@@ -1,10 +1,4 @@
-"""A minimal app wired like the real ones, for test_testing.py's browser tests.
-
-Served by uvicorn in a subprocess (appkit.testing.live_server), so it is a
-module of its own rather than a fixture: headers.install for the CSP, csrf for
-the login form's token, PasscodeGate for the session cookie, and a login form
-shaped like the apps'.
-"""
+"""A minimal app wired like the real ones, for test_testing.py's browser tests."""
 
 from __future__ import annotations
 

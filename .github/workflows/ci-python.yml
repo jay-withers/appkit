@@ -1,8 +1,6 @@
 name: ci-python
 
-# Runs the test suite, mypy, ruff and both coverage floors on a pull request,
-# through the shared jay-withers/workflows python.yml. Every app pins a release of this library,
-# so a red suite here is a broken app on its next bump.
+# Every app pins a release of this library, so a red suite here breaks an app's next bump.
 on:
   pull_request:
     branches: [main]
@@ -12,25 +10,16 @@ permissions:
 
 jobs:
   test:
-    # Not path filtered: a required check skipped by a path filter never
-    # reports, which blocks a pull request rather than passing it.
+    # Not path filtered: a required check skipped by a filter never reports.
     uses: jay-withers/workflows/.github/workflows/python.yml@724fd624a4482148fc6273ca51ae41b7ae107b4c # v1.42.4
     with:
       working-directory: .
-      # mise.toml's python, which python.yml runs; it must stay the apps'
-      # runtime image's (dev-containers python-app), whose own ci-container-build
-      # checks hold them together.
-      # Every extra, so every module's tests run.
+      # mise.toml's python must match the apps' runtime image.
       extras: dev azure backup web e2e
-      # Chromium for test_testing.py's browser tests.
       playwright: true
       coverage: appkit
-      # Both floors fail the check: the total, so the library can't slip, and
-      # the lines a PR changes, so new code comes with its tests. The table
-      # is in the job summary; there is no PR comment.
+      # Both the total and the lines a PR changes.
       coverage-min: "90"
       diff-coverage: "90"
       typecheck: mypy
-      # ruff check and ruff format --check, from the locked dev extra, so CI
-      # runs the ruff `make lint` does.
       lint: true

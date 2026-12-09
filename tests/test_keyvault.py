@@ -89,8 +89,7 @@ def test_a_secret_falls_through_to_the_vault(vault):
     )
     assert vault[0].vault_url == VAULT
     assert vault[0].credential is credential
-    # The name goes to the vault as it stands: only the environment lookup
-    # rewrites it.
+    # Only the environment lookup rewrites the name.
     assert vault[0].requested == ["APP-PASSCODE"]
 
 

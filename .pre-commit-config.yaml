@@ -55,21 +55,17 @@ repos:
       - id: shellcheck
         args: [--external-sources]
 
-  # ruff is both linter and formatter; its config is in pyproject.toml.
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10 # frozen: v0.17.6
     hooks:
       - id: ruff-check
         args: [--fix]
 
-      # Python only: the upstream hook's types_or includes markdown, and
-      # prose is not ruff's business.
+      # Python only: the upstream hook's types_or includes markdown.
       - id: ruff-format
         types_or: [python, pyi]
 
   - repo: https://github.com/hadolint/hadolint
     rev: 2eece55955ced00200be9729e9728cb7dacca505 # frozen: v2.15.1
     hooks:
-      # The hadolint binary comes from mise.toml, so linting needs no Docker
-      # daemon (and works inside Claude Code's Bash sandbox).
       - id: hadolint

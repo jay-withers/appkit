@@ -3,8 +3,7 @@
 import subprocess
 import sys
 
-# A None entry in sys.modules makes `import fastapi` raise ImportError, which
-# is what a job installing `appkit[azure]` (no `web` extra) would hit.
+# A None entry in sys.modules makes `import fastapi` raise ImportError.
 PROBE = """
 import sys
 sys.modules["fastapi"] = None
