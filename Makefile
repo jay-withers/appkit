@@ -13,7 +13,7 @@ install: ## Install mise tools, pre-commit hooks and Python dependencies
 	uv sync $(EXTRAS)
 
 # pytest is an extra, not a dependency group, so `uv run` alone would not install it.
-EXTRAS := --locked --extra dev --extra azure --extra backup --extra web --extra e2e
+EXTRAS := --locked --extra dev --extra azure --extra gcp --extra backup --extra web --extra e2e
 
 test: ## Run the test suite
 	uv run $(EXTRAS) pytest

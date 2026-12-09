@@ -15,7 +15,7 @@ jobs:
     with:
       working-directory: .
       # mise.toml's python must match the apps' runtime image.
-      extras: dev azure backup web e2e
+      extras: dev azure gcp backup web e2e
       playwright: true
       coverage: appkit
       # Both the total and the lines a PR changes.

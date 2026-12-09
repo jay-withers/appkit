@@ -13,6 +13,7 @@ and each app picks it up with a version bump.
 | `appkit.csrf` | Cross-site request forgery defences: `install(app)` refuses a cross-site POST/PUT/PATCH/DELETE (`Sec-Fetch-Site`, else `Origin` against `Host`); `token(request)` and `valid(request, presented)` are the login form's double-submit `csrf_token` (a `__Host-csrf` cookie); `token_in(html)` reads it back in tests | `web` |
 | `appkit.passcode` | The shared-passcode gate: `PasscodeGate(cookie_name, settings=, secret=)`, with `issue`, `valid`, `check_passcode` and the `require_session` dependency | `web` |
 | `appkit.keyvault` | Secret resolution (environment, then `.env`, then Key Vault) and the Azure credential | `azure` |
+| `appkit.secretmanager` | The same `resolve` / `resolve_optional` against Google Secret Manager (`projects/<project>/secrets/<name>/versions/latest`), with `google.auth.default()`'s credentials: the metadata server on Cloud Run, Application Default Credentials locally | `gcp` |
 | `appkit.backup` | The nightly age-encrypted copy of each document to Cloudflare R2, verified by restoring it | `backup` |
 | `appkit.integrity` | Does a stored document survive this code's rewrite (`roundtrip`), and pass the app's own consistency `check`? `require` raises `IntegrityError`, naming JSON paths but never values | none |
 | `appkit.selfcheck` | The post-deploy check loop, plus secret, backup and integrity checks | none |
@@ -42,8 +43,9 @@ Pin it in `[tool.uv.sources]`, not as `appkit @ git+https://...` in
 skips a PEP 508 direct reference.
 
 Extras: `web` (FastAPI) for `csrf`, `headers` and `passcode`, `azure` for `keyvault`,
-`backup` for running a backup. The core has no dependencies, so a batch job
-that only resolves secrets takes `appkit[azure]` and no web framework.
+`gcp` for `secretmanager`, `backup` for running a backup. The core has no
+dependencies, so a batch job that only resolves secrets takes `appkit[azure]`
+(or `appkit[gcp]`) and no web framework.
 
 The repo is public, so this needs no token. uv fetches a git source with the
 `git` CLI, so the image builder needs `git` (dev-containers' python-app-builder
@@ -87,5 +89,6 @@ A change here reaches every app on its next bump, so:
   the same sweep.
 - **Every fix gets a regression test here.** The apps' own tests keep
   covering how they use appkit.
-- **Nothing logs a secret's value**, and nothing imports the Azure SDK, boto3
-  or pyrage at module level: an app's pure code and tests must not need them.
+- **Nothing logs a secret's value**, and nothing imports the Azure or Google
+  Cloud SDKs, boto3 or pyrage at module level: an app's pure code and tests
+  must not need them.
