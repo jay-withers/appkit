@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `appkit`, the Python library behind the jay-withers apps on the shared
 Container Apps environment: security headers (`headers`), liveness and
 readiness (`health`), the home-screen install manifest (`manifest`), the
-passcode gate (`passcode`), secret resolution (`keyvault`), the nightly R2
+passcode gate (`passcode`), secret resolution (`keyvault` for Key Vault,
+`secretmanager` for Google Secret Manager), the nightly R2
 backup (`backup`), the selfcheck loop (`selfcheck`) and the browser-test helpers
 the apps' `tests/e2e/` use (`testing`). README.md has the table and
 how an app pins it. Built on template-repo-base, whose tooling notes follow.
@@ -18,9 +19,9 @@ how an app pins it. Built on template-repo-base, whose tooling notes follow.
   bump. Keep behaviour compatible, or use `feat!:` and bump every app in one
   sweep.
 - A fix gets a regression test here.
-- Never log a secret's value. Import the Azure SDK, boto3 and pyrage inside
-  functions only, never at module level (an app's pure code and tests must
-  not need them).
+- Never log a secret's value. Import the Azure and Google Cloud SDKs, boto3
+  and pyrage inside functions only, never at module level (an app's pure
+  code and tests must not need them).
 - appkit reads an app's settings through the protocols (`PasscodeSettings`,
   `BackupSettings`), and calls the app's `settings()` and `secret()` on every
   use rather than capturing them, so a test that clears the app's caches sees

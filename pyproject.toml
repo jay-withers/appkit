@@ -7,12 +7,16 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-# An extra, so a batch job using only keyvault, backup or selfcheck skips FastAPI.
+# An extra, so a batch job using only keyvault, secretmanager, backup or selfcheck skips FastAPI.
 web = ["fastapi>=0.115"]
 e2e = ["pytest-playwright>=0.7"]
 azure = [
   "azure-identity>=1.19",
   "azure-keyvault-secrets>=4.9",
+  "python-dotenv>=1.0",
+]
+gcp = [
+  "google-cloud-secret-manager>=2.20",
   "python-dotenv>=1.0",
 ]
 backup = [

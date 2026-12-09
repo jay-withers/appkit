@@ -8,7 +8,8 @@ PROBE = """
 import sys
 sys.modules["fastapi"] = None
 sys.modules["starlette"] = None
-import appkit, appkit.keyvault, appkit.backup, appkit.selfcheck, appkit.testing
+import appkit, appkit.keyvault, appkit.secretmanager
+import appkit.backup, appkit.selfcheck, appkit.testing
 """
 
 
