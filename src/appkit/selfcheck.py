@@ -1,16 +1,4 @@
-"""The checks behind every app's `selfcheck` command, and the loop that runs them.
-
-After every deploy, `make smoke` starts one run of each job with its args
-swapped for `selfcheck`. That run gets everything a real one does (the image,
-the managed identity, the env and the Key Vault references) and checks what a
-real run needs before it does anything. It sends no email, calls no model,
-logs in to nothing and writes nothing.
-
-An app lists its own checks (settings, its secrets, its storage, and its
-documents' integrity through `integrity_checks`) and passes
-them to `run()`, which exits 1 if any fails, naming each failure but never a
-secret's value. A failure fails the smoke test, which rolls the deploy back.
-"""
+"""The checks behind every app's `selfcheck` command, and the loop that runs them."""
 
 from __future__ import annotations
 
@@ -25,7 +13,6 @@ from .backup import Backup
 
 logger = logging.getLogger(__name__)
 
-# A label for the log line, and something to call that raises on failure.
 Check = tuple[str, Callable[[], object]]
 
 
@@ -48,15 +35,10 @@ def optional_secret_checks(
 
 
 def backup_checks(backup: Backup) -> list[Check]:
-    """The backup job's checks, or none in any other job.
-
-    Only the backup job is given a bucket, so a missing R2 key fails that job's
-    selfcheck without reading as a fault in the others.
-    """
+    """The backup job's checks, or none in any other job."""
     if not backup.configured():
         return []
     return [
-        # The backup's own resolver, so the check reads what the job will.
         *secret_checks(BACKUP_SECRETS, backup.secret),
         ("backup settings and keys", backup.keys),
         ("backup bucket", backup.check_bucket),
@@ -70,12 +52,7 @@ def integrity_checks(
     dump: Callable[[Any], str | bytes],
     check: Callable[[Any], list[str]] | None = None,
 ) -> list[Check]:
-    """One check that the stored document `name` survives this code's rewrite and
-    passes the app's own `check` (see `appkit.integrity`).
-
-    `load` returns the bytes exactly as stored, or None for a document never
-    written, which passes: a first run has nothing to lose.
-    """
+    """One check that the stored document `name` survives a rewrite and passes `check`."""
 
     def verify() -> None:
         raw = load()

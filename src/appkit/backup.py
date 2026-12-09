@@ -1,42 +1,4 @@
-"""The nightly off-Azure backup: copy each document, encrypted, and prove it restores.
-
-Was each app's `backup.py` (gym-log's, adapted by finances and career). An app
-declares its documents and builds one `Backup`; its `backup` CLI command calls
-`run()` and its selfcheck adds `selfcheck.backup_checks(...)`.
-
-An app's documents live in one LRS storage account in one subscription.
-Versioning, soft delete and the delete lock cover a bad write or a slip of the
-hand; they do nothing if the subscription itself is disabled or lost. So once
-a day the app's backup job reads each document *exactly as stored*, encrypts
-it with age, and puts it in Cloudflare R2 (the `cloudflare` repo's
-`jw-app-backups` bucket) under `daily/<app>/<UTC timestamp>/`. The first run in
-a month whose daily copy verifies, and that finds no `monthly/<app>/<yyyy-mm>/`
-copy, writes one there too: a run that fails on the 1st doesn't leave the month
-without one, and a bad copy never takes the month's slot. R2's lifecycle rules
-are the only retention; nothing here deletes.
-
-**Nothing is ever overwritten.** Every key carries the moment it was taken (and
-a monthly copy is only written where none exists), so a rerun or a retry, even
-one reading a document that went bad since, adds a copy instead of replacing a
-good one.
-
-**Two age recipients.** Every copy is encrypted to the owner's public key
-(`BACKUP_AGE_RECIPIENT`), whose private half stays offline, and to a separate
-*drill* key whose private half is the Key Vault secret `BACKUP-AGE-DRILL-KEY`.
-Either can decrypt. The drill key is what lets the job prove, on every run,
-that what it uploaded comes back: it downloads each object again, decrypts it,
-checks it is byte-for-byte what it read, and parses it the way the app does. A
-backup that has never been restored is a hope, not a backup. Whoever can read
-the drill key can already read the blob itself, so it widens nothing.
-
-**Copy first, judge second.** A document that fails to parse is still uploaded
-and then fails the run, so the job-failure alert fires while the last good
-copies are still in R2. A failure with one document or key is logged and
-counted, and the rest are still attempted.
-
-Needs the `backup` extra (pyrage, boto3), imported only inside the functions
-that use them.
-"""
+"""The nightly off-Azure backup: copy each document, encrypted, and prove it restores."""
 
 from __future__ import annotations
 
@@ -48,7 +10,6 @@ from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
-# The Key Vault secrets the backup job reads, by name. selfcheck checks each.
 R2_ACCESS_KEY_ID = "R2-ACCESS-KEY-ID"
 R2_SECRET_ACCESS_KEY = "R2-SECRET-ACCESS-KEY"  # noqa: S105 - a name, not a value
 DRILL_KEY = "BACKUP-AGE-DRILL-KEY"
@@ -73,9 +34,7 @@ class BackupSettings(Protocol):
 class Document:
     """One document an app backs up."""
 
-    # The name it is stored under, and the last part of its R2 key.
     name: str
-    # The bytes exactly as stored, or None if it has never been written.
     load: Callable[[], bytes | None]
     # Parses the bytes or raises: what "restores" means for this document.
     validate: Callable[[bytes], object]
@@ -94,12 +53,10 @@ class Backup:
         settings: Callable[[], BackupSettings],
         secret: Callable[[str], str],
     ) -> None:
-        # The key prefix under daily/ and monthly/, shared by every app writing
-        # to the bucket. The repository's name, so a restore knows where to look.
+        # The key prefix under daily/ and monthly/: the repository's name.
         self.app = app
         self.documents = tuple(documents)
-        # Two documents of one name would share a key, and the second would
-        # replace the first's verified copy within the same run.
+        # Two documents of one name would share a key.
         names = [doc.name for doc in self.documents]
         if len(names) != len(set(names)):
             raise ValueError(f"document names must be unique, got {names}")
@@ -113,11 +70,7 @@ class Backup:
         return f"monthly/{self.app}/{now:%Y-%m}/{name}.age"
 
     def configured(self) -> bool:
-        """Whether this process is the backup job (it alone is given a bucket).
-
-        Settings that don't load are someone else's failure to report, so they
-        read as "not the backup job" rather than raising.
-        """
+        """Whether this process is the backup job (it alone is given a bucket)."""
         try:
             return bool(self._settings().backup_bucket)
         except Exception:
@@ -145,13 +98,7 @@ class Backup:
         )
 
     def keys(self) -> tuple[list[Any], Any]:
-        """The recipients every copy is encrypted to, and the drill identity.
-
-        Raises ValueError, naming what is wrong but never a key, when the
-        backup settings are missing or a key doesn't parse; a Key Vault error
-        resolving the drill key propagates as itself. selfcheck calls it too,
-        so a deploy that would fail every nightly run fails its smoke test.
-        """
+        """The recipients every copy is encrypted to, and the drill identity."""
         from pyrage import x25519
 
         config = self._settings()
@@ -170,8 +117,7 @@ class Backup:
             recipient = x25519.Recipient.from_str(config.backup_age_recipient)
         except Exception:
             raise ValueError("BACKUP_AGE_RECIPIENT is not an age public key") from None
-        # Resolved outside the parse's try, so a Key Vault error (no access,
-        # not set, unreachable) is reported as itself, not as a malformed key.
+        # Outside the try, so a Key Vault error is reported as itself.
         drill_key = self.secret(DRILL_KEY).strip()
         try:
             drill = x25519.Identity.from_str(drill_key)
@@ -188,9 +134,7 @@ class Backup:
             logger.error("backup: %s", exc)
             return 1
         except Exception as exc:
-            # Key Vault or the R2 client: logged like every other failure, so
-            # the job's log says what went wrong rather than ending in a
-            # traceback.
+            # Logged rather than a traceback, like every other failure.
             logger.error("backup: FAIL setup: %s: %s", type(exc).__name__, str(exc)[:300])
             return 1
         bucket = self._settings().backup_bucket

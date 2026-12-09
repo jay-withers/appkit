@@ -1,32 +1,4 @@
-"""Is a stored document still consistent, and will this code write all of it back?
-
-The apps keep each document as one JSON blob, read whole and written whole.
-Parsing proves only that the bytes are a document. Two failures parse cleanly:
-
-- **A model that drops data.** Rename a field, or let a parser default a
-  missing key, and the old key is silently ignored on read and gone on the next
-  write. `roundtrip` catches it: it parses the stored bytes, serialises them the
-  way the app would write them, and reports every stored value that would not
-  survive.
-- **A document that contradicts itself.** An entry pointing at a deleted pot, a
-  duplicate id, a spend with a positive sign. The app passes its own `check`,
-  which returns one line per problem.
-
-`require` runs both and raises `IntegrityError`. An app calls it from its
-backup's parse function, so the nightly job alerts after the copy is safe, and
-`selfcheck.integrity_checks` runs it after every deploy, against the live
-document, so a model that would drop data is rolled back before it writes. The
-`parse` handed to it must be the model's plain parse, never that backup wrapper,
-or each would call the other forever.
-
-**Problems name a path, never a value.** These end up in Log Analytics, and the
-values are someone's money and training history. So a path shows an object key
-only when it reads as a schema field (`amount_pence`, `sets`); a key that may be
-data, such as an exercise name in an object keyed by name, shows as its position
-(`{key 3}`). An exception from `parse` or `dump` is reported by its type alone,
-since a validation message quotes the input. An app's `check` must keep to the
-same rule: name an index or an id, never an amount, a name or a note.
-"""
+"""Is a stored document still consistent, and will this code write all of it back?"""
 
 from __future__ import annotations
 
@@ -38,17 +10,12 @@ from typing import Any
 
 __all__ = ["IntegrityError", "problems", "require", "roundtrip"]
 
-# How many problems the exception message lists before summarising the rest.
-# selfcheck truncates its log line anyway; the full list is on `.problems`.
+# The full list is on `.problems`.
 SHOWN = 5
 
-# Values a writer may leave out rather than write, so their absence from the
-# rewritten document loses nothing. Not False or 0: `active: false` read back as
-# the default True, or a count read back as its default, is exactly the loss
-# this module exists to catch.
+# Not False or 0: those read back as a default are exactly the loss to catch.
 _EMPTY: tuple[Any, ...] = (None, "", [], {})
 
-# A key shown by name in a path: lower snake_case, as every schema field is.
 _FIELD = re.compile(r"[a-z_][a-z0-9_]{0,63}")
 
 
@@ -65,13 +32,7 @@ class IntegrityError(ValueError):
 def roundtrip(
     raw: bytes, parse: Callable[[bytes], Any], dump: Callable[[Any], str | bytes]
 ) -> list[str]:
-    """Every stored value that `dump(parse(raw))` would drop or change.
-
-    A subset comparison. A key the rewrite adds (a new field with its default)
-    is fine; a stored key it drops is a problem unless its value was empty
-    (`None`, `""`, `[]`, `{}`), which writers omit. Lists must keep their
-    length and compare item by item, since order is part of a log.
-    """
+    """Every stored value that `dump(parse(raw))` would drop or change."""
     return _examine(raw, parse, dump, None)
 
 
@@ -123,7 +84,6 @@ def _examine(
 
 
 def _compare(stored: Any, rewritten: Any, path: str, found: list[str]) -> None:
-    # One empty value written as another (`null` as `[]`) loses nothing.
     if _is_empty(stored) and _is_empty(rewritten):
         return
 
@@ -151,9 +111,7 @@ def _compare(stored: Any, rewritten: Any, path: str, found: list[str]) -> None:
             _compare(old, new, f"{path}[{index}]", found)
         return
 
-    # A scalar. bool is checked apart from int, since True == 1 in Python but a
-    # flag that became a number (or back) is a different value in the document.
-    # NaN never equals itself, so two of them would read as a change.
+    # bool apart from int, since True == 1; and NaN never equals itself.
     if _both_nan(stored, rewritten):
         return
     if isinstance(stored, bool) != isinstance(rewritten, bool) or stored != rewritten:

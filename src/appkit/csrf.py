@@ -1,42 +1,4 @@
-"""Cross-site request forgery defences: an origin check and a form token.
-
-Two layers, because they answer different things:
-
-**The origin check (`install`) covers every form and fetch.** Every unsafe
-request (POST, PUT, PATCH, DELETE) a browser sends cross-site is refused
-with a 403, so a page behind the passcode needs no token of its own. Browsers
-say where a request came from in `Sec-Fetch-Site`, which a page cannot forge
-or suppress. A browser too old to send it still sends `Origin` on a
-cross-origin POST, and that is compared with `Host` (host and port only: TLS
-ends at the ingress, so the app can't see the scheme the browser used, and
-HSTS keeps browsers off http). A request with neither passes: curl, a
-webhook, a test client, which carry no ambient cookies worth forging. A
-browser old enough to send neither on a form POST, or one whose extension
-strips both, falls back on the session cookie's `SameSite=Lax`. "same-site"
-is refused too: every app is its own subdomain of one site, and none should
-post into another. That also refuses a POST redirected through a sibling
-subdomain, which no app's flow does (Cloudflare Access is another site, and
-returns with a GET).
-
-**The form token (`token`, `valid`) is double-submit.** `token(request)`
-gives a page the value of the `__Host-csrf` cookie, minting one if the browser
-has none, and the middleware sets the cookie on that response only, so a page
-without a form sets nothing. The form posts it back as `csrf_token`, and
-`valid` checks the field matches the cookie. A forger can make a browser send
-the cookie but can't read it to fill in the field. It's on the login form,
-where `SameSite=Lax` session cookies prove nothing because there is no
-session yet, and it is the field DAST scanners (ZAP's "Absence of Anti-CSRF
-Tokens") look for. `__Host-` pins the cookie to this exact origin, over
-HTTPS, at `/`: no sibling subdomain can set it.
-
-A refused token should re-render the form with `token(request)`, so a retry
-works: a browser with no cookie that opens the login form in two tabs at once
-gets two tokens, and only the later tab's matches.
-
-The cookie is `Secure`, like the session cookie. Chromium and Firefox treat
-localhost as a secure origin, so a local `make run` over http works there;
-httpx does not, so a test client needs `base_url="https://testserver"`.
-"""
+"""Cross-site request forgery defences: an origin check and a form token."""
 
 from __future__ import annotations
 
@@ -50,20 +12,15 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import PlainTextResponse
 
 COOKIE_NAME = "__Host-csrf"
-# The form field. ZAP recognises this name as an anti-CSRF token.
 FIELD = "csrf_token"
-# A long-lived cookie: it is a random value, not a credential, and a login
-# page left open for a week should still submit.
+# Long-lived: it is a random value, not a credential.
 COOKIE_MAX_AGE_SECONDS = 30 * 24 * 3600
 
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-# `none` is a navigation the user started (typed, bookmarked); it carries no
-# forged intent.
+# `none` is a navigation the user started, so carries no forged intent.
 TRUSTED_SITES = frozenset({"same-origin", "none"})
 
-# What `token` mints: secrets.token_urlsafe(32), 43 URL-safe characters. A cookie
-# that doesn't look like one is replaced, so a junk value is never echoed into
-# a page.
+# A cookie that doesn't look minted is replaced, so junk is never echoed into a page.
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _FIELD_TAG = re.compile(rf"""<input\b[^>]*\bname=["']{FIELD}["'][^>]*>""")
 _VALUE = re.compile(r"""\bvalue=["']([^"']*)["']""")
@@ -98,10 +55,7 @@ def _host(netloc: str, scheme: str) -> str:
 
 
 def token(request: Request) -> str:
-    """The form token for this browser: its cookie's, or a new one the
-    middleware sets on this response. For templates, as a Jinja global:
-    `<input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">`.
-    """
+    """The form token for this browser: its cookie's, or a new one set on this response."""
     minted: str | None = getattr(request.state, _NEW, None)
     if minted is not None:
         return minted
@@ -114,12 +68,7 @@ def token(request: Request) -> str:
 
 
 def valid(request: Request, presented: str) -> bool:
-    """Whether the form's `csrf_token` matches this browser's cookie.
-
-    Compared as bytes, constant-time: `compare_digest` raises on a `str`
-    holding anything outside ASCII, and both values are whatever the client
-    sent.
-    """
+    """Whether the form's `csrf_token` matches this browser's cookie."""
     expected = request.cookies.get(COOKIE_NAME, "")
     return bool(expected) and hmac.compare_digest(
         presented.encode("utf-8"), expected.encode("utf-8")
@@ -137,12 +86,7 @@ def token_in(html: str) -> str:
 
 
 def install(app: FastAPI) -> None:
-    """Refuse cross-site unsafe requests, and set the token cookie when a
-    page used `token`.
-
-    Install it before `headers.install`, so the headers middleware wraps this
-    one and a refusal carries the security headers too.
-    """
+    """Refuse cross-site unsafe requests. Install it before `headers.install`."""
 
     @app.middleware("http")
     async def _csrf(

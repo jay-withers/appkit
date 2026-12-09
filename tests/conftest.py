@@ -1,9 +1,4 @@
-"""Fixtures shared by the suite.
-
-No test may reach a real Key Vault, R2 bucket or `.env`, however the machine
-running it is configured: each test runs in an empty directory, with the
-Azure variables cleared and `.env`'s cache emptied.
-"""
+"""Fixtures shared by the suite."""
 
 from __future__ import annotations
 

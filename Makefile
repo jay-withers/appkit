@@ -12,16 +12,13 @@ install: ## Install mise tools, pre-commit hooks and Python dependencies
 	pre-commit install --hook-type commit-msg
 	uv sync $(EXTRAS)
 
-# Every extra, so the suite covers every module. pytest is an extra, not a
-# dependency group, so `uv run` alone would not install it.
-# --locked, as CI runs: fail on a stale uv.lock rather than rewrite it.
+# pytest is an extra, not a dependency group, so `uv run` alone would not install it.
 EXTRAS := --locked --extra dev --extra azure --extra backup --extra web --extra e2e
 
 test: ## Run the test suite
 	uv run $(EXTRAS) pytest
 
-# The browser tests skip without Chromium (and fail under CI). This installs it
-# first; `--with-deps` is left to CI, since it needs root for apt.
+# `--with-deps` is left to CI, since it needs root for apt.
 e2e: ## Install Playwright's Chromium, then run the suite with the browser tests
 	uv run $(EXTRAS) playwright install chromium
 	uv run $(EXTRAS) pytest
