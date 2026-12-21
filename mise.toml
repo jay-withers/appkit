@@ -4,4 +4,4 @@ uv = "0.14.0"
 pre-commit = "4.7.0"
 # actionlint silently skips run: blocks without it.
 shellcheck = "0.12.0"
-hadolint = "2.16.1"
+hadolint = "2.17.0"
