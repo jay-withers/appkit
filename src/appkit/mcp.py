@@ -77,9 +77,10 @@ class BearerGate:
         if not token:
             return _refuse(404, "Not Found")
         scheme, _, presented = request.headers.get("authorization", "").partition(" ")
-        # As bytes: compare_digest raises on non-ASCII str.
+        # Bytes, as compare_digest raises on non-ASCII str: the header as sent (Starlette
+        # decodes it as latin-1), stripped as bytes so no UTF-8 byte is taken for a space.
         if scheme.lower() != "bearer" or not hmac.compare_digest(
-            presented.strip().encode("utf-8"), token.encode("utf-8")
+            presented.encode("latin-1").strip(), token.encode("utf-8")
         ):
             return _refuse(401, "Unauthorized", {"WWW-Authenticate": "Bearer"})
         # No GET: a standing event stream would keep the instance from scaling to zero.

@@ -172,6 +172,14 @@ def test_a_missing_or_wrong_bearer_is_refused(authorization: str | None) -> None
     assert inner.calls == 0
 
 
+@pytest.mark.parametrize("configured", ["t\xe9st-token", "token-\xe0", "\U0001f511-token"])
+def test_the_right_non_ascii_token_gets_through(configured: str) -> None:
+    client, inner = gated(lambda: configured)
+    authorization = f"Bearer {configured}".encode()
+    assert client.post("/mcp", headers={b"authorization": authorization}).status_code == 200
+    assert inner.calls == 1
+
+
 @pytest.mark.parametrize("presented", ["Bearer test", "Bearer t\xe9st"])
 def test_a_non_ascii_token_is_compared_rather_than_failing(presented: str) -> None:
     client, inner = gated(lambda: "t\xe9st-token")
@@ -180,7 +188,7 @@ def test_a_non_ascii_token_is_compared_rather_than_failing(presented: str) -> No
     assert inner.calls == 0
 
 
-def test_the_token_is_compared_in_constant_time_as_utf8_bytes(
+def test_the_token_is_compared_in_constant_time_as_bytes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     compared: list[tuple[bytes, bytes]] = []
