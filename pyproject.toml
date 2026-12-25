@@ -23,6 +23,7 @@ backup = [
   "pyrage>=1.4",
   "boto3>=1.44",
 ]
+mcp = ["mcp>=2,<3"]
 # httpx2: starlette's TestClient deprecated httpx, which `filterwarnings = ["error"]` fails on.
 dev = [
   "pytest>=8.3",

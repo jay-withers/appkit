@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `appkit`, the Python library behind the jay-withers apps on the shared
 Container Apps environment: security headers (`headers`), liveness and
 readiness (`health`), the home-screen install manifest (`manifest`), the
-passcode gate (`passcode`), secret resolution (`keyvault` for Key Vault,
+passcode gate (`passcode`), the read-only MCP server and its bearer-token gate
+(`mcp`), secret resolution (`keyvault` for Key Vault,
 `secretmanager` for Google Secret Manager), the nightly R2
 backup (`backup`), the selfcheck loop (`selfcheck`) and the browser-test helpers
 the apps' `tests/e2e/` use (`testing`). README.md has the table and
@@ -125,4 +126,11 @@ Changes considered and declined, one line each: what, why not, and what
 would change the answer. Reviews read this first, so they don't propose
 them again.
 
-- None yet.
+- `appkit.mcp` offers read-only tools only: every tool is marked read-only, and
+  there is no write path. An app that needs Claude to change things is a new
+  design, not a flag here.
+- `/mcp` is POST only, with no server stream and no subscriptions: an open one
+  would stop a Cloud Run service scaling to zero.
+- `/mcp` has the SDK's DNS-rebinding protection off: it guards an
+  unauthenticated server on localhost, every request here needs a token no
+  browser holds, and a host list would have to track every app's domains.
