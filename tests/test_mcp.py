@@ -278,6 +278,20 @@ def server() -> Iterator[TestClient]:
         yield client
 
 
+@asynccontextmanager
+async def in_process() -> AsyncIterator[httpx2.AsyncClient]:
+    """The demo app started, and an async client reaching it in-process with the token."""
+    app = served(demo())
+    transport = httpx2.ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=transport, base_url="https://testserver", headers=bearer(TOKEN)
+        ) as http,
+    ):
+        yield http
+
+
 def rpc(
     client: TestClient, method: str, params: dict[str, Any] | None = None, **headers: str
 ) -> httpx2.Response:
@@ -337,12 +351,7 @@ def test_no_subscription_stream_can_be_opened() -> None:
     headers = {**HEADERS, "MCP-Protocol-Version": version, "Mcp-Method": "subscriptions/listen"}
 
     async def main() -> httpx2.Response:
-        app = served(demo())
-        transport = httpx2.ASGITransport(app=app)
-        async with (
-            app.router.lifespan_context(app),
-            httpx2.AsyncClient(transport=transport, base_url="https://testserver") as http,
-        ):
+        async with in_process() as http:
             # A stream never ends, so without a limit a regression would hang the run.
             with fail_after(5):
                 return await http.post("/mcp", json=body, headers=headers)
@@ -361,12 +370,8 @@ def test_each_app_needs_a_manager_of_its_own_as_one_runs_only_once() -> None:
 
 def test_the_sdk_client_can_connect_and_call_a_tool() -> None:
     async def main() -> str:
-        app = served(demo())
         async with (
-            app.router.lifespan_context(app),
-            httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app=app), headers=bearer(TOKEN)
-            ) as http,
+            in_process() as http,
             Client(streamable_http_client("https://testserver/mcp", http_client=http)) as client,
         ):
             result = await client.call_tool("greet", {"name": "Jay"})
