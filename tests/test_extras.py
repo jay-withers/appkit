@@ -1,4 +1,4 @@
-"""The core and the non-web extras must import without FastAPI installed."""
+"""The core and the non-web extras must import without FastAPI or the MCP SDK installed."""
 
 import subprocess
 import sys
@@ -8,19 +8,29 @@ PROBE = """
 import sys
 sys.modules["fastapi"] = None
 sys.modules["starlette"] = None
+sys.modules["mcp"] = None
 import appkit, appkit.keyvault, appkit.secretmanager
 import appkit.backup, appkit.selfcheck, appkit.testing
 """
 
 
-def test_non_web_modules_import_without_fastapi() -> None:
-    result = subprocess.run([sys.executable, "-c", PROBE], capture_output=True, text=True)  # noqa: S603
+def run(probe: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)  # noqa: S603
+
+
+def test_non_web_modules_import_without_fastapi_or_the_mcp_sdk() -> None:
+    result = run(PROBE)
     assert result.returncode == 0, result.stderr
 
 
 def test_web_modules_do_need_fastapi() -> None:
     """The probe is real: it does break the modules that import FastAPI."""
-    probe = PROBE.replace("appkit.selfcheck", "appkit.selfcheck, appkit.headers")
-    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)  # noqa: S603
+    result = run(PROBE.replace("appkit.selfcheck", "appkit.selfcheck, appkit.headers"))
     assert result.returncode != 0
     assert "fastapi" in result.stderr
+
+
+def test_the_mcp_module_does_need_the_mcp_extra() -> None:
+    result = run('import sys\nsys.modules["mcp"] = None\nimport appkit.mcp\n')
+    assert result.returncode != 0
+    assert "No module named 'mcp" in result.stderr
