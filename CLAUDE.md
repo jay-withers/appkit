@@ -31,9 +31,8 @@ how an app pins it. Built on template-repo-base, whose tooling notes follow.
   browser tests skip without Chromium; `make e2e` installs it first, and CI
   installs it through ci-python's `playwright: true`. CI's `test / Test`
   is ci-python (`mise.toml`'s Python, which must stay the apps' runtime
-  image's; mypy, ruff, and 90% floors on total and diff coverage). It becomes a required
-  check once github-repos lists it for appkit; until then, never merge with
-  it red.
+  image's; mypy, ruff, and 90% floors on total and diff coverage). It is a
+  required check.
 
 ## Tools
 
