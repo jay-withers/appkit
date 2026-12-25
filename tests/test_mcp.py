@@ -362,7 +362,7 @@ def test_no_subscription_stream_can_be_opened() -> None:
     assert response.json()["error"]["message"] == "Method not found"
 
 
-def test_each_app_needs_a_manager_of_its_own_as_one_runs_only_once() -> None:
+def test_each_call_makes_a_new_manager_as_one_runs_only_once() -> None:
     for _ in range(2):
         with TestClient(served(demo()), base_url="https://testserver") as client:
             assert rpc(client, "tools/list").status_code == 200
