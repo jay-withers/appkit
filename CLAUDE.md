@@ -126,9 +126,9 @@ Changes considered and declined, one line each: what, why not, and what
 would change the answer. Reviews read this first, so they don't propose
 them again.
 
-- `appkit.mcp` offers read-only tools only: every tool is marked read-only, and
-  there is no write path. An app that needs Claude to change things is a new
-  design, not a flag here.
+- `appkit.mcp` serves read-only tools only: it marks every tool read-only, so an
+  app registers none that changes anything. An app that needs Claude to change
+  things is a new design, not a flag here.
 - `/mcp` is POST only, with no server stream and no subscriptions: an open one
   would stop a Cloud Run service scaling to zero.
 - `/mcp` has the SDK's DNS-rebinding protection off: it guards an

@@ -67,8 +67,9 @@ templates.env.globals["csrf_token"] = csrf.token
 ## MCP
 
 `appkit.mcp` lets Claude (a claude.ai connector included) read an app through
-the app's own tools, and nothing else: no tool writes. The app writes the tools;
-appkit gives them the server, the gate and the paging. In `create_app()`:
+tools the app defines; appkit gives them the server, the gate and the paging.
+Every tool is marked read-only, so register none that changes anything. In
+`create_app()`:
 
 ```python
 from collections.abc import AsyncIterator
