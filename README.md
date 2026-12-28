@@ -13,6 +13,7 @@ and each app picks it up with a version bump.
 | `appkit.csrf` | Cross-site request forgery defences: `install(app)` refuses a cross-site POST/PUT/PATCH/DELETE (`Sec-Fetch-Site`, else `Origin` against `Host`); `token(request)` and `valid(request, presented)` are the login form's double-submit `csrf_token` (a `__Host-csrf` cookie); `token_in(html)` reads it back in tests | `web` |
 | `appkit.passcode` | The shared-passcode gate: `PasscodeGate(cookie_name, settings=, secret=)`, with `issue`, `valid`, `check_passcode`, `set_session` and the `require_session` dependency | `web` |
 | `appkit.googlesignin` | Sign in with Google beside the passcode, for a list of email addresses (see [Sign in with Google](#sign-in-with-google)): `GoogleSignIn(gate, config=, base_url=)`, with `available`, `start` and `finish` | `web` |
+| `appkit.microsoftsignin` | Sign in with Microsoft beside the passcode, for a list of Entra object IDs in one tenant, with no client secret (see [Sign in with Microsoft](#sign-in-with-microsoft)): `MicrosoftSignIn(gate, settings=, signing_key=, base_url=, assertion=)`, with `available`, `start` and `finish` | `web` |
 | `appkit.mcp` | A read-only MCP server for the app's own tools at `/mcp` (see [MCP](#mcp)): `session_manager(name, instructions=, tools=)` marks every tool read-only and answers stateless JSON; `BearerGate(app, token)` puts it behind a bearer token, 404 while none is set; `record`, `paged` and `to_json` send stored records a page at a time | `mcp` |
 | `appkit.ai` | The shared AI (see [AI](#ai)): `complete(messages, project=)` returns Gemini's reply, and raises on a blocked, unfinished or empty one | `ai` |
 | `appkit.keyvault` | Secret resolution (environment, then `.env`, then Key Vault) and the Azure credential | `azure` |
@@ -25,7 +26,7 @@ and each app picks it up with a version bump.
 Each app keeps what is really its own: its `Settings` class, its list of
 documents and secrets, and thin cached wrappers (`secret()`, `credential()`)
 that its tests can clear. appkit reads settings through small protocols
-(`PasscodeSettings`, `BackupSettings`) whose field names match the apps'
+(`PasscodeSettings`, `MicrosoftSettings`, `BackupSettings`) whose field names match the apps'
 existing settings.
 
 ## Using it
@@ -45,7 +46,8 @@ Pin it in `[tool.uv.sources]`, not as `appkit @ git+https://...` in
 `dependencies`: Renovate bumps a uv git source's tag (running `uv lock`), but
 skips a PEP 508 direct reference.
 
-Extras: `web` (FastAPI) for `csrf`, `googlesignin`, `headers` and `passcode`, `azure` for `keyvault`,
+Extras: `web` (FastAPI) for `csrf`, `googlesignin`, `headers`,
+`microsoftsignin` and `passcode`, `azure` for `keyvault`,
 `gcp` for `secretmanager`, `backup` for running a backup, `mcp` for `mcp`,
 `ai` for `ai`. The
 core has no dependencies, so a batch job that only resolves secrets takes
@@ -125,6 +127,49 @@ A form post would not do: the CSP is `form-action 'self'`.
 - The session cookie holds no email address, and nothing from Google is stored or
   logged. The callback's URL carries a single-use code, so keep query strings out
   of the app's own logs.
+
+## Sign in with Microsoft
+
+`appkit.microsoftsignin` does the same for the accounts of one Microsoft Entra
+tenant. The routes, refusals and login-page link are as for Google, at
+`/login/microsoft` and this module's own `CALLBACK_PATH`. Only the set-up
+differs:
+
+```python
+from appkit.microsoftsignin import ASSERTION_SCOPE, MicrosoftSignIn
+
+microsoft = MicrosoftSignIn(
+    gate,
+    settings=settings,
+    signing_key=lambda: optional_secret("MICROSOFT-SIGN-IN-KEY"),
+    base_url=lambda: settings().app_url,
+    assertion=lambda: credential().get_token(ASSERTION_SCOPE).token,
+)
+```
+
+- The app's `Settings` has three `str` fields, all "" by default and none a
+  secret: `microsoft_tenant_id`, `microsoft_client_id` and
+  `microsoft_allowed_object_ids` (separated by commas or spaces). With all three
+  empty, `available()` is False and nothing is looked up. With only some, or a
+  value that isn't a GUID, it is False and a warning names what is wrong. The
+  passcode works as before either way.
+- There is no client secret. The app registration has a federated credential that
+  trusts the app's user-assigned managed identity, whose token `assertion` returns.
+  It is fetched only to finish a sign-in, so a sign-in can't finish on a laptop.
+- appkit can't time `assertion` out, and azure-identity waits up to five minutes by
+  default. Give the credential a `connection_timeout` and `read_timeout` to refuse
+  sooner. At most four sign-ins wait at once, so the rest of the app carries on.
+- `signing_key` is random and at least 32 characters (`openssl rand -hex 32`). It
+  signs the flow cookie and, with the gate's key, the sessions, so changing it
+  ends them.
+- List people by object ID (Entra, *Users*, *Object ID*), never by email, which
+  Microsoft says not to use to decide who gets in. A guest's is the one this
+  tenant shows. Object IDs are personal, so keep them out of repos and logs.
+- Removing or disabling someone in Entra stops new sign-ins only. To end their
+  session, take their object ID off the list and restart the app.
+- Register `<base URL>/login/microsoft/callback` as a *Web* redirect URI.
+- A gate takes one provider: a second `MicrosoftSignIn` or `GoogleSignIn` on it
+  replaces the first one's list.
 
 ## MCP
 
