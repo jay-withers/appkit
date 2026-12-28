@@ -11,7 +11,7 @@ permissions:
 jobs:
   test:
     # Not path filtered: a required check skipped by a filter never reports.
-    uses: jay-withers/workflows/.github/workflows/python.yml@5e97d4efdb2dce0968009aa987a3aede8b196de5 # v1.48.6
+    uses: jay-withers/workflows/.github/workflows/python.yml@3d9c1b0fa0c55d692fd8ea379e598082acb951e5 # v1.50.5
     with:
       working-directory: .
       # mise.toml's python must match the apps' runtime image.
