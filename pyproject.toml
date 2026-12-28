@@ -24,6 +24,7 @@ backup = [
   "boto3>=1.44",
 ]
 mcp = ["mcp>=2,<3"]
+ai = ["google-auth[requests]>=2.40"]
 # httpx2: starlette's TestClient deprecated httpx, which `filterwarnings = ["error"]` fails on.
 dev = [
   "pytest>=8.3",
