@@ -15,6 +15,7 @@ and each app picks it up with a version bump.
 | `appkit.googlesignin` | Sign in with Google beside the passcode, for a list of email addresses (see [Sign in with Google](#sign-in-with-google)): `GoogleSignIn(gate, config=, base_url=)`, with `available`, `start` and `finish` | `web` |
 | `appkit.microsoftsignin` | Sign in with Microsoft beside the passcode, for a list of Entra object IDs in one tenant, with no client secret (see [Sign in with Microsoft](#sign-in-with-microsoft)): `MicrosoftSignIn(gate, settings=, signing_key=, base_url=, assertion=)`, with `available`, `start` and `finish` | `web` |
 | `appkit.mcp` | A read-only MCP server for the app's own tools at `/mcp` (see [MCP](#mcp)): `session_manager(name, instructions=, tools=)` marks every tool read-only and answers stateless JSON; `BearerGate(app, token)` puts it behind a bearer token, 404 while none is set; `record`, `paged` and `to_json` send stored records a page at a time | `mcp` |
+| `appkit.ai` | The shared AI (see [AI](#ai)): `complete(messages, project=)` returns Gemini's reply, and raises on a blocked, unfinished or empty one | `ai` |
 | `appkit.keyvault` | Secret resolution (environment, then `.env`, then Key Vault) and the Azure credential | `azure` |
 | `appkit.secretmanager` | The same `resolve` / `resolve_optional` against Google Secret Manager (`projects/<project>/secrets/<name>/versions/latest`), with `google.auth.default()`'s credentials: the metadata server on Cloud Run, Application Default Credentials locally. PermissionDenied always raises, so every optional secret's container must exist; one with no version is None | `gcp` |
 | `appkit.backup` | The nightly age-encrypted copy of each document to Cloudflare R2, verified by restoring it | `backup` |
@@ -47,7 +48,8 @@ skips a PEP 508 direct reference.
 
 Extras: `web` (FastAPI) for `csrf`, `googlesignin`, `headers`,
 `microsoftsignin` and `passcode`, `azure` for `keyvault`,
-`gcp` for `secretmanager`, `backup` for running a backup, `mcp` for `mcp`. The
+`gcp` for `secretmanager`, `backup` for running a backup, `mcp` for `mcp`,
+`ai` for `ai`. The
 core has no dependencies, so a batch job that only resolves secrets takes
 `appkit[azure]` (or `appkit[gcp]`) and no web framework.
 
@@ -224,6 +226,37 @@ def create_app() -> FastAPI:
   `paged(limit, offset, lists, SENT, **rest)` sends one page of each list with
   its total and, when cut, the `offset` that gets the rest; `to_json(page)` is
   what the tool returns.
+
+## AI
+
+`appkit.ai` is one way for every app to call a model:
+
+```python
+from appkit import ai
+
+reply = ai.complete(
+    [
+        {"role": "system", "content": "You write short training summaries."},
+        {"role": "user", "content": prompt},
+    ],
+    project=settings().ai_project,
+)
+```
+
+It calls Gemini 3.5 Flash-Lite in the `jaywithers-ai` Google project, at the EU
+endpoint, so prompts are processed in the EU. Google doesn't train on
+them. It may cache one for up to 24 hours, and keep one its abuse checks flag
+for up to 90 days.
+
+There is no API key. The app calls as its own service account, which needs an
+`ai_callers` entry in gcp-landingzone's bootstrap. An empty
+`project` raises before anything is sent: leave it empty by default, so a local
+run or a test calls nothing by accident. To call it locally as yourself, run
+`gcloud auth application-default login`, then set the project and
+`GOOGLE_CLOUD_QUOTA_PROJECT` to `jaywithers-ai`.
+
+A call takes a few seconds and can fail, so catch it where the app has a
+fallback, and never call it from `selfcheck`.
 
 ## Developing
 
