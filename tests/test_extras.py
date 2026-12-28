@@ -34,3 +34,10 @@ def test_the_mcp_module_does_need_the_mcp_extra() -> None:
     result = run('import sys\nsys.modules["mcp"] = None\nimport appkit.mcp\n')
     assert result.returncode != 0
     assert "No module named 'mcp" in result.stderr
+
+
+def test_google_sign_in_needs_only_the_web_extra() -> None:
+    """career runs on Azure, without Google's SDK."""
+    probe = 'import sys\nsys.modules["google"] = None\nsys.modules["mcp"] = None\n'
+    result = run(probe + "import appkit.googlesignin\n")
+    assert result.returncode == 0, result.stderr

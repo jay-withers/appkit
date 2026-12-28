@@ -11,7 +11,8 @@ and each app picks it up with a version bump.
 | `appkit.health` | `/healthz` (from memory, reporting `IMAGE_TAG` as `version`) and `/readyz` (the app's own `ready()`, 503 when it raises): `install(app, environment=, ready=)` | `web` |
 | `appkit.manifest` | The home-screen install manifest: `build(name=, short_name=, colour=, icons=)`, opening on `/` unless `start_url=` says otherwise, with `id` pinned to `/`; `png_icons(prefix)` names the three Android PNGs | none |
 | `appkit.csrf` | Cross-site request forgery defences: `install(app)` refuses a cross-site POST/PUT/PATCH/DELETE (`Sec-Fetch-Site`, else `Origin` against `Host`); `token(request)` and `valid(request, presented)` are the login form's double-submit `csrf_token` (a `__Host-csrf` cookie); `token_in(html)` reads it back in tests | `web` |
-| `appkit.passcode` | The shared-passcode gate: `PasscodeGate(cookie_name, settings=, secret=)`, with `issue`, `valid`, `check_passcode` and the `require_session` dependency | `web` |
+| `appkit.passcode` | The shared-passcode gate: `PasscodeGate(cookie_name, settings=, secret=)`, with `issue`, `valid`, `check_passcode`, `set_session` and the `require_session` dependency | `web` |
+| `appkit.googlesignin` | Sign in with Google beside the passcode, for a list of email addresses (see [Sign in with Google](#sign-in-with-google)): `GoogleSignIn(gate, config=, base_url=)`, with `available`, `start` and `finish` | `web` |
 | `appkit.mcp` | A read-only MCP server for the app's own tools at `/mcp` (see [MCP](#mcp)): `session_manager(name, instructions=, tools=)` marks every tool read-only and answers stateless JSON; `BearerGate(app, token)` puts it behind a bearer token, 404 while none is set; `record`, `paged` and `to_json` send stored records a page at a time | `mcp` |
 | `appkit.keyvault` | Secret resolution (environment, then `.env`, then Key Vault) and the Azure credential | `azure` |
 | `appkit.secretmanager` | The same `resolve` / `resolve_optional` against Google Secret Manager (`projects/<project>/secrets/<name>/versions/latest`), with `google.auth.default()`'s credentials: the metadata server on Cloud Run, Application Default Credentials locally. PermissionDenied always raises, so every optional secret's container must exist; one with no version is None | `gcp` |
@@ -43,7 +44,7 @@ Pin it in `[tool.uv.sources]`, not as `appkit @ git+https://...` in
 `dependencies`: Renovate bumps a uv git source's tag (running `uv lock`), but
 skips a PEP 508 direct reference.
 
-Extras: `web` (FastAPI) for `csrf`, `headers` and `passcode`, `azure` for `keyvault`,
+Extras: `web` (FastAPI) for `csrf`, `googlesignin`, `headers` and `passcode`, `azure` for `keyvault`,
 `gcp` for `secretmanager`, `backup` for running a backup, `mcp` for `mcp`. The
 core has no dependencies, so a batch job that only resolves secrets takes
 `appkit[azure]` (or `appkit[gcp]`) and no web framework.
@@ -63,6 +64,61 @@ csrf.install(app)  # before headers, so a refusal carries the headers too
 headers.install(app)
 templates.env.globals["csrf_token"] = csrf.token
 ```
+
+## Sign in with Google
+
+`appkit.googlesignin` lets the people on an app's list in with their Google
+account. Their session is the passcode gate's, so `require_session` and `valid`
+take either kind. An app adds two routes beside its `/login`, outside the gate:
+
+```python
+from appkit.googlesignin import CALLBACK_PATH, GOOGLE_SECRET, GoogleSignIn, Refusal
+
+google = GoogleSignIn(
+    gate,
+    config=lambda: optional_secret(GOOGLE_SECRET),
+    base_url=lambda: settings().base_url,
+)
+
+REFUSALS = {
+    Refusal.CANCELLED: "Sign-in was cancelled.",
+    Refusal.EXPIRED: "That sign-in expired. Try again.",
+    Refusal.NOT_ALLOWED: "That Google account can't open this app.",
+    Refusal.FAILED: "Google sign-in isn't working. Try again.",
+}
+
+
+@public.get("/login/google")
+def google_start() -> Response:
+    return google.start()
+
+
+@public.get(CALLBACK_PATH)
+def google_callback(request: Request) -> Response:
+    return google.finish(
+        request, to="/", refused=lambda why: _login_page(request, REFUSALS[why], 403)
+    )
+```
+
+The login page shows a plain link to `/login/google` while `google.available()`.
+A form post would not do: the CSP is `form-action 'self'`.
+
+- The secret `GOOGLE-SIGN-IN` is one JSON object: `{"client_id": "...",
+  "client_secret": "...", "allowed_emails": ["..."]}`. With none set, or a broken
+  one (which logs a warning), `available()` is False and the passcode works as
+  before. An empty list allows nobody.
+- Register `<base URL>/login/google/callback` as the OAuth client's redirect URI.
+  The base URL is the app's setting, never the `Host` header.
+- The list is checked on every request, so taking someone off it ends their
+  session. A lookup that caches, as the apps' `optional_secret` does, sees the
+  new list after a restart.
+- Google sessions are signed with the gate's key, so changing the passcode ends
+  them too, unless the app sets a cookie secret.
+- Use `def` routes, as above, not `async def`: reading the secret and asking
+  Google both block.
+- The session cookie holds no email address, and nothing from Google is stored or
+  logged. The callback's URL carries a single-use code, so keep query strings out
+  of the app's own logs.
 
 ## MCP
 
