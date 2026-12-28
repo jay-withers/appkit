@@ -163,6 +163,8 @@ microsoft = MicrosoftSignIn(
 - List people by object ID (Entra, *Users*, *Object ID*), never by email, which
   Microsoft says not to use to decide who gets in. A guest's is the one this
   tenant shows. Object IDs are personal, so keep them out of repos and logs.
+- Removing or disabling someone in Entra stops new sign-ins only. To end their
+  session, take their object ID off the list and restart the app.
 - Register `<base URL>/login/microsoft/callback` as a *Web* redirect URI.
 - A gate takes one provider: a second `MicrosoftSignIn` or `GoogleSignIn` on it
   replaces the first one's list.
