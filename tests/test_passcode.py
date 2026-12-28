@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import time
 from dataclasses import dataclass, replace
 
@@ -112,6 +114,9 @@ def test_a_token_this_gate_issued_is_valid(gate):
         "١٢.sig",
         # A signature outside ASCII used to raise TypeError in compare_digest.
         f"{int(time.time())}.é",
+        # Too big for a float, and then for int() to parse.
+        "9" * 400 + ".sig",
+        "person." + "9" * 5000 + ".sig",
     ],
 )
 def test_a_token_this_gate_did_not_issue_is_refused(gate, token):
@@ -184,3 +189,20 @@ def test_the_login_path_is_configurable(world):
     app.get("/", dependencies=[Depends(gate.require_session)])(lambda: {})
     response = TestClient(app, follow_redirects=False).get("/")
     assert response.headers["location"] == "/signin"
+
+
+def test_set_session_gives_the_cookie_the_settings_lifetime(world, gate):
+    response = Response()
+    gate.set_session(response, gate.issue())
+    cookie = response.headers["set-cookie"]
+    assert cookie.startswith("app_session=")
+    for attribute in ("Max-Age=3600", "HttpOnly", "Secure", "SameSite=lax", "Path=/"):
+        assert attribute in cookie
+
+
+def test_a_passcode_token_issued_before_named_sessions_existed_is_still_valid(gate):
+    """Computed here, not by `issue`, so a change to the format shows."""
+    issued = str(int(time.time()))
+    key = hashlib.sha256(b"test-passcode").digest()
+    signature = hmac.new(key, issued.encode(), hashlib.sha256).hexdigest()
+    assert gate.valid(f"{issued}.{signature}")

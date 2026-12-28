@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `appkit`, the Python library behind the jay-withers apps on the shared
 Container Apps environment: security headers (`headers`), liveness and
 readiness (`health`), the home-screen install manifest (`manifest`), the
-passcode gate (`passcode`), the read-only MCP server and its bearer-token gate
+passcode gate (`passcode`), Google sign-in beside it (`googlesignin`), the
+read-only MCP server and its bearer-token gate
 (`mcp`), secret resolution (`keyvault` for Key Vault,
 `secretmanager` for Google Secret Manager), the nightly R2
 backup (`backup`), the selfcheck loop (`selfcheck`) and the browser-test helpers
@@ -130,6 +131,8 @@ them again.
   things is a new design, not a flag here.
 - `/mcp` is POST only, with no server stream and no subscriptions: an open one
   would stop a Cloud Run service scaling to zero.
+- `appkit.googlesignin` uses the standard library, not an OAuth package: it is one
+  redirect and one POST, and every app would carry the dependency.
 - `/mcp` has the SDK's DNS-rebinding protection off: it guards an
   unauthenticated server on localhost, every request here needs a token no
   browser holds, and a host list would have to track every app's domains.

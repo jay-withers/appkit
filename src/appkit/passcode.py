@@ -1,19 +1,33 @@
-"""The shared-passcode gate in front of every app's pages."""
+"""The gate in front of every app's pages: a shared passcode, and sessions that name a person."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import inspect
+import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Annotated, Protocol
 
-from fastapi import Cookie, HTTPException, status
+from fastapi import Cookie, HTTPException, Response, status
 
 PASSCODE_SECRET = "APP-PASSCODE"  # noqa: S105 - a name, not a value
 
 CLOCK_SKEW_SECONDS = 300
+
+_PERSON = "person"
+# Bounded, as int() and float arithmetic raise on enough digits.
+_ISSUED = re.compile(r"[0-9]{1,12}")
+
+
+@dataclass(frozen=True, repr=False)
+class People:
+    """Who may hold a named session, and a random secret that helps to sign them."""
+
+    names: frozenset[str]
+    key: bytes
 
 
 class PasscodeSettings(Protocol):
@@ -44,6 +58,8 @@ class PasscodeGate:
         self.login_path = login_path
         self._settings = settings
         self._secret = secret
+        # Asked on every use. None means nobody holds a named session.
+        self.people: Callable[[], People | None] = lambda: None
         self.require_session = self._dependency()
 
     def signing_key(self) -> bytes:
@@ -60,30 +76,67 @@ class PasscodeGate:
     def issue(self) -> str:
         """A signed session token for a browser that has presented the passcode."""
         issued = str(int(time.time()))
-        signature = hmac.new(self.signing_key(), issued.encode("ascii"), hashlib.sha256)
-        return f"{issued}.{signature.hexdigest()}"
+        return f"{issued}.{_signature(self.signing_key(), issued)}"
+
+    def issue_for(self, person: str) -> str:
+        """A signed session token, good only while `person` is in `people()`.
+
+        The name is in the signature, not the token, so the cookie doesn't reveal it.
+        """
+        people = self.people()
+        if people is None:
+            raise ValueError("this gate has no named sessions")
+        issued = str(int(time.time()))
+        signature = _signature(self._people_key(people), _person_text(issued, person))
+        return f"{_PERSON}.{issued}.{signature}"
+
+    def set_session(self, response: Response, token: str) -> None:
+        """Set `token` as the session cookie, for as long as the settings say."""
+        response.set_cookie(
+            self.cookie_name,
+            token,
+            max_age=self._settings().cookie_max_age_seconds,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+        )
+
+    def _people_key(self, people: People) -> bytes:
+        # Both: a key from the passcode alone could be guessed offline by anyone holding a
+        # token, and apps may share `people.key`.
+        text = b".".join((b"session", self.cookie_name.encode("utf-8"), self.signing_key()))
+        return hmac.new(people.key, text, hashlib.sha256).digest()
 
     def valid(self, token: str | None) -> bool:
-        """Whether `token` is one this gate issued and has not expired."""
+        """Whether `token` is one this gate issued, has not expired, and names nobody
+        who has since lost access."""
         if not token or "." not in token:
             return False
-        issued, _, signature = token.partition(".")
-        # str.isdigit accepts non-ASCII digits, which .encode("ascii") would raise on.
-        if not (issued.isascii() and issued.isdigit()):
+        named = token.startswith(f"{_PERSON}.")
+        issued, _, signature = token.removeprefix(f"{_PERSON}.").partition(".")
+        if not _ISSUED.fullmatch(issued):
+            return False
+        # A token stamped by a fast clock would otherwise outlive its lifetime.
+        age = time.time() - int(issued)
+        if not -CLOCK_SKEW_SECONDS <= age < self._settings().cookie_max_age_seconds:
             return False
 
         try:
-            key = self.signing_key()
+            if named:
+                people = self.people()
+                if people is None:
+                    return False
+                key = self._people_key(people)
+                texts = [_person_text(issued, person) for person in people.names]
+            else:
+                key, texts = self.signing_key(), [issued]
         except ValueError:
             return False
-        expected = hmac.new(key, issued.encode("ascii"), hashlib.sha256).hexdigest()
         # Constant-time, and as bytes: compare_digest raises on non-ASCII str.
-        if not hmac.compare_digest(signature.encode("utf-8"), expected.encode("ascii")):
-            return False
-
-        # A token stamped by a fast clock would otherwise outlive its lifetime.
-        age = time.time() - int(issued)
-        return -CLOCK_SKEW_SECONDS <= age < self._settings().cookie_max_age_seconds
+        presented = signature.encode("utf-8")
+        return any(
+            hmac.compare_digest(presented, _signature(key, text).encode("ascii")) for text in texts
+        )
 
     def check_passcode(self, presented: str) -> bool:
         """Whether `presented` is the configured passcode."""
@@ -121,3 +174,11 @@ class PasscodeGate:
             return_annotation=None,
         )
         return require_session
+
+
+def _person_text(issued: str, person: str) -> str:
+    return f"{_PERSON}.{issued}.{person}"
+
+
+def _signature(key: bytes, text: str) -> str:
+    return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
