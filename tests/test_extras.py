@@ -10,7 +10,7 @@ sys.modules["fastapi"] = None
 sys.modules["starlette"] = None
 sys.modules["mcp"] = None
 import appkit, appkit.keyvault, appkit.secretmanager
-import appkit.backup, appkit.selfcheck, appkit.testing
+import appkit.ai, appkit.backup, appkit.selfcheck, appkit.testing
 """
 
 
@@ -34,6 +34,11 @@ def test_the_mcp_module_does_need_the_mcp_extra() -> None:
     result = run('import sys\nsys.modules["mcp"] = None\nimport appkit.mcp\n')
     assert result.returncode != 0
     assert "No module named 'mcp" in result.stderr
+
+
+def test_the_ai_module_imports_without_googles_sdk() -> None:
+    result = run('import sys\nsys.modules["google"] = None\nimport appkit.ai\n')
+    assert result.returncode == 0, result.stderr
 
 
 def test_google_sign_in_needs_only_the_web_extra() -> None:
