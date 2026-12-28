@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `appkit`, the Python library behind the jay-withers apps on the shared
 Container Apps environment: security headers (`headers`), liveness and
 readiness (`health`), the home-screen install manifest (`manifest`), the
-passcode gate (`passcode`), Google sign-in beside it (`googlesignin`), the
+passcode gate (`passcode`), Google or Microsoft sign-in beside it
+(`googlesignin` and `microsoftsignin`, over the private `_signin`), the
 read-only MCP server and its bearer-token gate
 (`mcp`), secret resolution (`keyvault` for Key Vault,
 `secretmanager` for Google Secret Manager), the nightly R2
@@ -25,9 +26,11 @@ how an app pins it. Built on template-repo-base, whose tooling notes follow.
   and pyrage inside functions only, never at module level (an app's pure
   code and tests must not need them).
 - appkit reads an app's settings through the protocols (`PasscodeSettings`,
-  `BackupSettings`), and calls the app's `settings()` and `secret()` on every
-  use rather than capturing them, so a test that clears the app's caches sees
-  the change.
+  `MicrosoftSettings`, `BackupSettings`), and calls the app's `settings()` and
+  `secret()` on every use rather than capturing them, so a test that clears the
+  app's caches sees the change.
+- The apps' tests replace `googlesignin.urlopen` and `AUTHORIZE_URL` (and the
+  `microsoftsignin` pair), so those names stay in each module, not `_signin`.
 - `make test` and `make typecheck` run with every extra. `test_testing.py`'s
   browser tests skip without Chromium; `make e2e` installs it first, and CI
   installs it through ci-python's `playwright: true`. CI's `test / Test`
@@ -131,8 +134,9 @@ them again.
   things is a new design, not a flag here.
 - `/mcp` is POST only, with no server stream and no subscriptions: an open one
   would stop a Cloud Run service scaling to zero.
-- `appkit.googlesignin` uses the standard library, not an OAuth package: it is one
-  redirect and one POST, and every app would carry the dependency.
+- `appkit.googlesignin` and `appkit.microsoftsignin` use the standard library, not
+  an OAuth package: each is one redirect and one POST, and every app would carry
+  the dependency.
 - `/mcp` has the SDK's DNS-rebinding protection off: it guards an
   unauthenticated server on localhost, every request here needs a token no
   browser holds, and a host list would have to track every app's domains.
