@@ -106,14 +106,18 @@ A form post would not do: the CSP is `form-action 'self'`.
 - The secret `GOOGLE-SIGN-IN` is one JSON object: `{"client_id": "...",
   "client_secret": "...", "allowed_emails": ["..."]}`. With none set, or a broken
   one (which logs a warning), `available()` is False and the passcode works as
-  before. An empty list allows nobody.
+  before. An empty list allows nobody. A lookup that raises isn't tried again for a
+  minute.
+- List Gmail or Google Workspace addresses. For any other, Google only says that
+  somebody once proved they owned it, which may have been a previous holder.
 - Register `<base URL>/login/google/callback` as the OAuth client's redirect URI.
   The base URL is the app's setting, never the `Host` header.
 - The list is checked on every request, so taking someone off it ends their
   session. A lookup that caches, as the apps' `optional_secret` does, sees the
   new list after a restart.
-- Google sessions are signed with the gate's key, so changing the passcode ends
-  them too, unless the app sets a cookie secret.
+- Google sessions are signed with both the client secret and the gate's key, so
+  changing the client secret ends them, and so does changing the cookie secret or,
+  in an app without one, the passcode.
 - Use `def` routes, as above, not `async def`: reading the secret and asking
   Google both block.
 - The session cookie holds no email address, and nothing from Google is stored or

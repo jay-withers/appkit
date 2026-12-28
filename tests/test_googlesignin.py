@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import threading
@@ -326,8 +327,41 @@ def test_a_passcode_session_works_beside_google(gate, sign_in):
     assert gate.valid(gate.issue())
 
 
-def test_a_named_token_is_refused_by_a_gate_without_google(world, gate):
-    assert not gate.valid(gate.issue_for(PERSON))
+def gate_for(world: GoogleWorld, cookie_name: str = "app_session") -> PasscodeGate:
+    return PasscodeGate(cookie_name, settings=lambda: world.settings, secret=world.secret)
+
+
+def test_a_named_token_is_refused_by_a_gate_without_google(world, gate, sign_in):
+    assert not gate_for(world).valid(gate.issue_for(PERSON))
+    with pytest.raises(ValueError, match="named sessions"):
+        gate_for(world).issue_for(PERSON)
+
+
+def test_a_named_token_cannot_be_used_to_guess_the_passcode(gate, sign_in):
+    """Whoever holds one could try passcodes offline if they alone made the key."""
+    _, issued, signature = gate.issue_for(PERSON).split(".")
+    key = hashlib.sha256(b"test-passcode").digest()
+    for text in (f"person.{issued}.{PERSON}", f"{issued}.{PERSON}", issued):
+        assert hmac.new(key, text.encode(), hashlib.sha256).hexdigest() != signature
+
+
+def test_another_app_sharing_the_google_client_does_not_take_the_token(world, gate, sign_in):
+    other = gate_for(world, "other_session")
+    GoogleSignIn(other, config=world.read_config, base_url=lambda: world.base_url)
+    assert other.valid(other.issue_for(PERSON))
+    assert not other.valid(gate.issue_for(PERSON))
+
+
+@pytest.mark.parametrize("rotated", ["passcode", "cookie secret", "client secret"])
+def test_changing_any_of_the_keys_ends_named_sessions(world, gate, sign_in, rotated):
+    token = gate.issue_for(PERSON)
+    if rotated == "passcode":
+        world.secrets[PASSCODE_SECRET] = "a-new-passcode"
+    elif rotated == "cookie secret":
+        world.settings = replace(world.settings, cookie_secret="a-fixed-key")
+    else:
+        world.configure(client_secret="a-new-client-secret")
+    assert not gate.valid(token)
 
 
 def test_neither_kind_of_token_can_be_rewritten_as_the_other(world, gate, sign_in):
@@ -411,6 +445,73 @@ def test_broken_configuration_leaves_the_passcode_working(
     assert gate.check_passcode("test-passcode")
     client.cookies.set("app_session", gate.issue())
     assert client.get("/").status_code == 200
+
+
+def test_a_failed_lookup_is_not_repeated_for_a_minute(world, gate, sign_in, monkeypatch):
+    """The apps cache a secret but not an exception, and a lookup can take a minute to fail."""
+    lookups = 0
+
+    def lookup() -> str | None:
+        nonlocal lookups
+        lookups += 1
+        return world.read_config()
+
+    sign_in = GoogleSignIn(gate, config=lookup, base_url=lambda: world.base_url)
+    world.unreadable = RuntimeError("denied")
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    for _ in range(3):
+        assert not sign_in.available()
+        assert not gate.valid(f"person.{int(time.time())}.x")
+    assert lookups == 1
+
+    world.unreadable = None
+    now += 59
+    assert not sign_in.available()
+    now += 2
+    assert sign_in.available()
+    assert sign_in.available()
+    assert lookups == 3
+
+
+def test_one_request_retries_a_failed_lookup_while_others_carry_on(gate, monkeypatch):
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    during: list[bool] = []
+    broken = True
+
+    def lookup() -> str | None:
+        if broken:
+            raise RuntimeError("denied")
+        if not during:
+            during.append(retrying.available())
+        return json.dumps(CONFIG)
+
+    retrying = GoogleSignIn(gate, config=lookup, base_url=lambda: "https://app.example.com")
+    assert not retrying.available()
+    broken = False
+    now += 61
+    assert retrying.available()
+    assert during == [False]
+
+
+def test_an_expired_token_does_not_cost_a_lookup(world, gate):
+    lookups: list[None] = []
+    GoogleSignIn(gate, config=lambda: lookups.append(None), base_url=lambda: world.base_url)
+    assert not gate.valid("person.1.x")
+    assert not lookups
+    assert not gate.valid(f"person.{int(time.time())}.x")
+    assert lookups
+
+
+def test_a_base_url_that_raises_hides_google_and_warns(world, gate, caplog):
+    def broken() -> str:
+        raise RuntimeError(f"no settings for {PERSON}")
+
+    sign_in = GoogleSignIn(gate, config=world.read_config, base_url=broken)
+    assert not sign_in.available()
+    assert "RuntimeError" in caplog.text
+    assert PERSON not in caplog.text
 
 
 def test_the_routes_lead_back_to_the_login_page_when_not_set_up(world, client):
@@ -559,6 +660,57 @@ def test_google_being_too_slow_is_a_clean_failure(client, google, monkeypatch):
 
     google.answer = slow
     assert_refused(client, complete(client, google), Refusal.FAILED)
+
+
+def test_a_flood_of_callbacks_cannot_tie_up_every_thread(app, client, google):
+    arrived, release = threading.Semaphore(0), threading.Event()
+
+    def hold() -> tuple[int, bytes]:
+        arrived.release()
+        release.wait(5)
+        return 400, b"{}"
+
+    google.answer = hold
+    answer = start(client, google)
+    cookie = {"cookie": f"{FLOW_COOKIE}={client.cookies[FLOW_COOKIE]}"}
+
+    def replay() -> None:
+        browser(app).get(f"{CALLBACK_PATH}?{urlencode(answer)}", headers=cookie)
+
+    threads = [threading.Thread(target=replay) for _ in range(4)]
+    # Lets anything past the limit through, rather than hang on it.
+    timer = threading.Timer(3, release.set)
+    timer.start()
+    try:
+        for thread in threads:
+            thread.start()
+        for _ in threads:
+            assert arrived.acquire(timeout=5)
+        assert_refused(client, finish(client, answer), Refusal.FAILED)
+        assert google.calls == 4
+    finally:
+        release.set()
+        timer.cancel()
+        for thread in threads:
+            thread.join()
+
+    google.answer = None
+    assert complete(client, google).headers["location"] == "/"
+
+
+@pytest.mark.parametrize("breakage", ["empty", "raises"])
+def test_a_session_that_cannot_be_signed_is_a_clean_failure(
+    world, client, google, caplog, breakage
+):
+    answer = start(client, google)
+    if breakage == "empty":
+        world.secrets[PASSCODE_SECRET] = ""
+    else:
+        del world.secrets[PASSCODE_SECRET]
+    assert_refused(client, finish(client, answer), Refusal.FAILED)
+    assert FLOW_COOKIE not in client.cookies
+    assert {"empty": "ValueError", "raises": "RuntimeError"}[breakage] in caplog.text
+    assert PASSCODE_SECRET not in caplog.text
 
 
 @pytest.mark.parametrize(

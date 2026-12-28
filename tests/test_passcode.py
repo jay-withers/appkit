@@ -114,6 +114,9 @@ def test_a_token_this_gate_issued_is_valid(gate):
         "١٢.sig",
         # A signature outside ASCII used to raise TypeError in compare_digest.
         f"{int(time.time())}.é",
+        # Too big for a float, and then for int() to parse.
+        "9" * 400 + ".sig",
+        "person." + "9" * 5000 + ".sig",
     ],
 )
 def test_a_token_this_gate_did_not_issue_is_refused(gate, token):

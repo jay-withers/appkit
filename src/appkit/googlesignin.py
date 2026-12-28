@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from http.client import HTTPException
+from threading import BoundedSemaphore
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -22,7 +23,7 @@ from urllib.request import urlopen
 from fastapi import Request, Response, status
 from fastapi.responses import RedirectResponse
 
-from appkit.passcode import CLOCK_SKEW_SECONDS, PasscodeGate
+from appkit.passcode import CLOCK_SKEW_SECONDS, PasscodeGate, People
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,8 @@ AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105 - an address
 ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 TIMEOUT_SECONDS = 10
+MAX_EXCHANGES = 4
+RETRY_SECONDS = 60
 
 
 class Refusal(StrEnum):
@@ -79,6 +82,8 @@ class GoogleSignIn:
         self._gate = gate
         self._read = config
         self._base_url = base_url
+        self._exchanges = BoundedSemaphore(MAX_EXCHANGES)
+        self._retry_at = 0.0
         gate.people = self._people
 
     def available(self) -> bool:
@@ -124,14 +129,22 @@ class GoogleSignIn:
         """Answer Google's callback: a session and a redirect to `to`, or the page `refused`
         makes. Pass a fixed path as `to`, never one from the request."""
         try:
-            person = self._person(request)
+            session = self._session(request)
         except _Refused as exc:
             response = refused(exc.why)
         else:
             response = RedirectResponse(to, status.HTTP_303_SEE_OTHER)
-            self._gate.set_session(response, self._gate.issue_for(person))
+            self._gate.set_session(response, session)
         response.delete_cookie(FLOW_COOKIE, httponly=True, secure=True, samesite="lax")
         return response
+
+    def _session(self, request: Request) -> str:
+        person = self._person(request)
+        try:
+            return self._gate.issue_for(person)
+        except Exception as exc:
+            logger.warning("google sign-in failed: can't sign a session: %s", type(exc).__name__)
+            raise _Refused(Refusal.FAILED) from None
 
     def _person(self, request: Request) -> str:
         query = request.query_params
@@ -146,7 +159,14 @@ class GoogleSignIn:
         if not code:
             raise _Refused(Refusal.FAILED)
 
-        claims = _exchange(config, code, verifier)
+        # One flow cookie can be replayed with any number of made-up codes.
+        if not self._exchanges.acquire(blocking=False):
+            logger.warning("google sign-in refused: too many at once")
+            raise _Refused(Refusal.FAILED)
+        try:
+            claims = _exchange(config, code, verifier)
+        finally:
+            self._exchanges.release()
         _check_meant_for_us(claims, config.client_id, nonce)
         email = claims.get("email")
         person = _normal(email) if isinstance(email, str) else ""
@@ -155,21 +175,30 @@ class GoogleSignIn:
             raise _Refused(Refusal.NOT_ALLOWED)
         return person
 
-    def _people(self) -> frozenset[str]:
+    def _people(self) -> People | None:
         config = self._config()
-        return config.allowed if config else frozenset()
+        return People(config.allowed, config.client_secret.encode("utf-8")) if config else None
 
     def _config(self) -> _Config | None:
         """The configuration, or None: a broken one must not take the passcode down with it."""
+        # A lookup can take a minute to fail, and anyone can cause one.
+        if time.monotonic() < self._retry_at:
+            return None
+        if self._retry_at:
+            # This request retries, and the rest don't wait for it.
+            self._retry_at = time.monotonic() + RETRY_SECONDS
         try:
             raw = self._read()
+            if not raw or not raw.strip():
+                self._retry_at = 0.0
+                return None
+            base_url = self._base_url().rstrip("/")
         except Exception as exc:
+            self._retry_at = time.monotonic() + RETRY_SECONDS
             # The type alone: this can't tell what a lookup puts in its message.
-            logger.warning("%s is unreadable: %s", GOOGLE_SECRET, type(exc).__name__)
+            logger.warning("%s can't be read: %s", GOOGLE_SECRET, type(exc).__name__)
             return None
-        if not raw or not raw.strip():
-            return None
-        base_url = self._base_url().rstrip("/")
+        self._retry_at = 0.0
         if not base_url:
             logger.warning("%s is set, but the app has no base URL", GOOGLE_SECRET)
             return None
