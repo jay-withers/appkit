@@ -10,7 +10,7 @@ readiness (`health`), the home-screen install manifest (`manifest`), the
 passcode gate (`passcode`), Google or Microsoft sign-in beside it
 (`googlesignin` and `microsoftsignin`, over the private `_signin`), the
 read-only MCP server and its bearer-token gate
-(`mcp`), the shared AI client (`ai`), secret resolution (`keyvault` for Key Vault,
+(`mcp`), secret resolution (`keyvault` for Key Vault,
 `secretmanager` for Google Secret Manager), the nightly R2
 backup (`backup`), the selfcheck loop (`selfcheck`) and the browser-test helpers
 the apps' `tests/e2e/` use (`testing`). README.md has the table and
@@ -22,9 +22,6 @@ how an app pins it. Built on template-repo-base, whose tooling notes follow.
   bump. Keep behaviour compatible, or use `feat!:` and bump every app in one
   sweep.
 - A fix gets a regression test here.
-- `appkit.ai` calls Gemini's `eu` endpoint only: health's prompts are medical
-  records, and `global` may process them anywhere. Never put a prompt or a
-  reply in an error or a log line.
 - Never log a secret's value. Import the Azure and Google Cloud SDKs, boto3
   and pyrage inside functions only, never at module level (an app's pure
   code and tests must not need them).
@@ -132,6 +129,8 @@ Changes considered and declined, one line each: what, why not, and what
 would change the answer. Reviews read this first, so they don't propose
 them again.
 
+- No shared AI client: each app calls its own cloud's models, and those APIs
+  differ, so there is nothing to share.
 - `appkit.mcp` serves read-only tools only: it marks every tool read-only, so an
   app registers none that changes anything. An app that needs Claude to change
   things is a new design, not a flag here.
