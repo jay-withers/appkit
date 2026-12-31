@@ -197,7 +197,8 @@ RESTORE = Restore(
 RESTORE.run({"finances.json": args.file}, force=args.force)  # the exit code
 ```
 
-- The key is asked for at a hidden prompt, and is never logged.
+- The key is asked for at a hidden prompt, and is never logged. Without a terminal
+  that can hide it, the restore stops before reading it.
 - It returns 1, with every local file as it was, when `remote` names a variable
   (the app isn't using local files), a local file exists and `force` is off, or any
   backup can't be read, opened or parsed, or lacks the top-level key its `LocalFile`
@@ -206,7 +207,9 @@ RESTORE.run({"finances.json": args.file}, force=args.force)  # the exit code
   deletes the old local copy, which counts as an existing file for `force`.
 - Broken `check` rules, and fields this release would drop, are warnings: the
   backup is still restored, byte for byte.
-- The message for an existing file says to pass `--force`, so give the CLI that flag.
+- The message for an existing file names `--force`, so give the CLI that flag.
+- Gitignore `<local file>*` for each file (`.finances.json*`), not just its name: a
+  killed run can leave decrypted `.tmp` and `.old` files beside it.
 
 ## MCP
 

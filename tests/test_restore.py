@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import fnmatch
 import getpass
+import io
 import json
 import logging
+import os
 import pathlib
 import stat
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -196,27 +200,30 @@ def test_an_existing_local_file_needs_force(world: World, caplog: pytest.LogCapt
     log = world.sealed("log", LOG)
     assert world.run(log) == 1
     assert world.local() == {".log.json": OLD}
-    assert "a local log.json already exists" in caplog.text
+    assert "--force would replace log.json" in caplog.text
     assert world.run(log, force=True) == 0
     assert world.local() == {".log.json": LOG}
 
 
-def test_leaving_out_an_optional_file_deletes_the_old_local_one(world: World) -> None:
+def test_leaving_out_an_optional_file_deletes_the_old_local_one(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
     """An old chat would sit beside a log it isn't about."""
     world.chat.write_bytes(OLD)
     log = world.sealed("log", LOG)
     assert world.run(log) == 1
     assert world.local() == {".log.chat.json": OLD}
+    assert "--force would delete chat.json (no backup of it was given)" in caplog.text
     assert world.run(log, force=True) == 0
     assert world.local() == {".log.json": LOG}
 
 
 def _fail_on(monkeypatch: pytest.MonkeyPatch, method: str, name: str) -> None:
-    """Make one `pathlib.Path` method fail for the files called `name`."""
+    """Make one `pathlib.Path` method fail for the files matching `name`."""
     real = getattr(pathlib.Path, method)
 
     def full(path: pathlib.Path, *args: Any, **kwargs: Any) -> Any:
-        if path.name == name:
+        if fnmatch.fnmatch(path.name, name):
             raise OSError(28, "No space left on device")
         return real(path, *args, **kwargs)
 
@@ -248,10 +255,11 @@ def test_an_old_file_that_cannot_be_deleted_is_named(
     world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     world.log.write_bytes(OLD)
-    _fail_on(monkeypatch, "unlink", ".log.json.old")
+    _fail_on(monkeypatch, "unlink", ".log.json.*.old")
     assert world.run(world.sealed("log", LOG), force=True) == 0
     assert world.log.read_bytes() == LOG
-    assert f"can't delete {world.log}.old" in caplog.text
+    [kept] = world.folder.glob("*.old")
+    assert f"can't delete {kept}" in caplog.text
 
 
 def test_a_broken_rule_or_an_unknown_field_warns_and_still_restores(
@@ -303,3 +311,102 @@ def test_file_names_must_be_unique() -> None:
 def test_a_check_needs_a_dump() -> None:
     with pytest.raises(ValueError, match=r"a\.json"):
         LocalFile("a.json", "a thing", "k", pathlib.Path, json.loads, check=lambda _: [])
+
+
+def test_a_file_the_owner_called_old_is_never_touched(world: World) -> None:
+    world.log.write_bytes(OLD)
+    (world.folder / ".log.json.old").write_bytes(b"keep")
+    assert world.run(world.sealed("log", LOG), force=True) == 0
+    assert world.local() == {".log.json": LOG, ".log.json.old": b"keep"}
+
+
+@pytest.mark.parametrize("call", [1, 2])
+def test_ctrl_c_during_the_swap_leaves_the_old_files(
+    world: World, monkeypatch: pytest.MonkeyPatch, call: int
+) -> None:
+    before = {".log.json": OLD, ".log.chat.json": OLD}
+    for name, raw in before.items():
+        (world.folder / name).write_bytes(raw)
+    log, chat = world.sealed("log", LOG), world.sealed("chat", CHAT)
+    real, calls = pathlib.Path.replace, 0
+
+    def interrupted(path: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+        nonlocal calls
+        calls += 1
+        moved = real(path, target)
+        assert world.log.exists(), "the local file went missing"
+        if calls == call:
+            raise KeyboardInterrupt
+        return moved
+
+    monkeypatch.setattr(pathlib.Path, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        world.run(log, chat, force=True)
+    assert world.local() == before
+
+
+def test_a_file_that_cannot_be_put_back_does_not_stop_the_others(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.log.write_bytes(OLD)
+    world.chat.write_bytes(OLD)
+    log, chat = world.sealed("log", LOG), world.sealed("chat", CHAT)
+    real = pathlib.Path.replace
+
+    def failing(path: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+        if fnmatch.fnmatch(path.name, ".log.json.*old"):
+            raise OSError(5, "Input/output error")
+        moved = real(path, target)
+        if path.name == ".log.chat.json.tmp":
+            raise OSError(5, "Input/output error")
+        return moved
+
+    monkeypatch.setattr(pathlib.Path, "replace", failing)
+    assert world.run(log, chat, force=True) == 1
+    assert world.chat.read_bytes() == OLD
+    [kept] = world.folder.glob("*.old")
+    assert kept.read_bytes() == OLD
+    assert f"can't put {world.log} back: the old one is at {kept}" in caplog.text
+
+
+def test_a_local_file_made_while_the_key_was_typed_needs_force(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow(*_args: object) -> str:
+        world.log.write_bytes(OLD)
+        return str(OWNER)
+
+    monkeypatch.setattr(getpass, "getpass", slow)
+    assert world.run(world.sealed("log", LOG)) == 1
+    assert world.local() == {".log.json": OLD}
+
+
+@pytest.mark.filterwarnings("ignore::getpass.GetPassWarning")
+def test_a_key_that_would_show_is_never_read(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    typed = io.StringIO(f"{OWNER}\n")
+    monkeypatch.setattr(sys, "stdin", typed)
+    monkeypatch.setattr(getpass, "getpass", getpass.fallback_getpass)  # type: ignore[attr-defined]
+    assert world.run(world.sealed("log", LOG)) == 1
+    assert typed.tell() == 0
+    assert world.local() == {}
+    assert "run this in a real terminal" in caplog.text
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_disk_without_hard_links_still_restores_or_rolls_back(
+    world: World, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    def unsupported(*_args: object) -> None:
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", unsupported)
+    before = {".log.json": OLD, ".log.chat.json": OLD}
+    for name, raw in before.items():
+        (world.folder / name).write_bytes(raw)
+    log, chat = world.sealed("log", LOG), world.sealed("chat", CHAT)
+    if fails:
+        _fail_on(monkeypatch, "replace", ".log.chat.json.tmp")
+    assert world.run(log, chat, force=True) == int(fails)
+    assert world.local() == (before if fails else {".log.json": LOG, ".log.chat.json": CHAT})

@@ -9,7 +9,10 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import os
 import pathlib
+import secrets
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -67,12 +70,7 @@ class Restore:
             logger.error("refusing to restore: %s is set, and this only writes local files", remote)
             return 1
 
-        existing = [file.name for file in self.files if file.path().exists()]
-        if existing and not force:
-            logger.error(
-                "refusing to restore: a local %s already exists. Pass --force to replace it.",
-                " and ".join(existing),
-            )
+        if not force and self._refuse_existing(backups):
             return 1
 
         try:
@@ -86,12 +84,31 @@ class Restore:
             for problem in _problems(file, opened.get(file.name)):
                 logger.warning("restore: check %s: %s", file.name, problem)
 
+        # One may have been made while the key prompt was open.
+        if not force and self._refuse_existing(backups):
+            return 1
         try:
             _write_all({file.path(): opened.get(file.name) for file in self.files})
         except OSError as exc:
             logger.error("restore: can't write the local files: %s", exc.strerror)
             return 1
         return 0
+
+    def _refuse_existing(self, backups: Mapping[str, str | None]) -> bool:
+        """Whether local files are in the way, logging what `--force` would do to each."""
+        would = [
+            f"replace {file.name}"
+            if backups.get(file.name) is not None
+            else f"delete {file.name} (no backup of it was given)"
+            for file in self.files
+            if file.path().exists()
+        ]
+        if would:
+            logger.error(
+                "refusing to restore over existing local files: --force would %s",
+                " and ".join(would),
+            )
+        return bool(would)
 
     def _open(self, backups: Mapping[str, str | None]) -> dict[str, bytes]:
         """Each backup decrypted. Raises ValueError, without the key, if any is no good."""
@@ -104,7 +121,13 @@ class Restore:
             if (path := backups.get(file.name)) is not None
         }
         try:
-            key = x25519.Identity.from_str(getpass.getpass("age secret key (not shown): ").strip())
+            with warnings.catch_warnings():
+                # It warns, then reads the key with echo on.
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                typed = getpass.getpass("age secret key (not shown): ")
+            key = x25519.Identity.from_str(typed.strip())
+        except getpass.GetPassWarning:
+            raise ValueError("can't hide the key here: run this in a real terminal") from None
         except Exception:
             raise ValueError("that is not an age secret key (AGE-SECRET-KEY-1...)") from None
 
@@ -153,39 +176,66 @@ def _problems(file: LocalFile, raw: bytes | None) -> list[str]:
 
 def _write_all(contents: Mapping[pathlib.Path, bytes | None]) -> None:
     """Give every path its bytes (None deletes it), or leave them all as they were."""
-    undo: dict[pathlib.Path, pathlib.Path | None] = {}
+    olds: dict[pathlib.Path, pathlib.Path] = {}
+    changing: list[pathlib.Path] = []
     try:
         for path, raw in contents.items():
             if raw is not None:
                 _stage(_beside(path, ".tmp"), raw)
+        for path in contents:
+            if path.exists():
+                olds[path] = _beside(path, f".{secrets.token_hex(8)}.old")
+                _set_aside(path, olds[path])
         for path, raw in contents.items():
-            old = _beside(path, ".old") if path.exists() else None
-            if old:
-                path.replace(old)
-            undo[path] = old
-            if raw is not None:
+            # Before the change, so Ctrl-C straight after it is still undone.
+            changing.append(path)
+            if raw is None:
+                path.unlink(missing_ok=True)
+            else:
                 _beside(path, ".tmp").replace(path)
     except BaseException:
-        for path, old in undo.items():
-            if old:
-                old.replace(path)
-            else:
-                path.unlink(missing_ok=True)
+        for path in changing:
+            _put_back(path, olds)
         raise
     finally:
         for path in contents:
             _beside(path, ".tmp").unlink(missing_ok=True)
+        for old in olds.values():
+            try:
+                old.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("restore: can't delete %s: %s", old, exc.strerror)
 
     for path, raw in contents.items():
         if raw is not None:
             logger.info("restored %s", path)
-        elif undo[path]:
+        elif path in olds:
             logger.info("deleted %s: it belonged with the data this replaced", path)
-        if old := undo[path]:
-            try:
-                old.unlink()
-            except OSError as exc:
-                logger.warning("restore: can't delete %s: %s", old, exc.strerror)
+
+
+def _set_aside(path: pathlib.Path, old: pathlib.Path) -> None:
+    """Keep `path`'s contents at `old` too, leaving `path` in place."""
+    try:
+        os.link(path, old)
+    except OSError:
+        _stage(old, path.read_bytes())
+
+
+def _put_back(path: pathlib.Path, olds: dict[pathlib.Path, pathlib.Path]) -> None:
+    """Undo a change to `path`. An old file that won't go back is left out of `olds`,
+    so it isn't deleted."""
+    old = olds.get(path)
+    try:
+        if old:
+            old.replace(path)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as exc:
+        if old:
+            del olds[path]
+            logger.error("restore: can't put %s back: the old one is at %s", path, old)
+        else:
+            logger.error("restore: can't delete the new %s: %s", path, exc.strerror)
 
 
 def _beside(path: pathlib.Path, suffix: str) -> pathlib.Path:
