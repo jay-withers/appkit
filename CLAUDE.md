@@ -12,7 +12,7 @@ passcode gate (`passcode`), Google or Microsoft sign-in beside it
 read-only MCP server and its bearer-token gate
 (`mcp`), secret resolution (`keyvault` for Key Vault,
 `secretmanager` for Google Secret Manager), the nightly R2
-backup (`backup`), the selfcheck loop (`selfcheck`) and the browser-test helpers
+backup (`backup`) and the restore from it (`restore`), the selfcheck loop (`selfcheck`) and the browser-test helpers
 the apps' `tests/e2e/` use (`testing`). README.md has the table and
 how an app pins it. Built on template-repo-base, whose tooling notes follow.
 

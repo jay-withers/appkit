@@ -18,6 +18,7 @@ and each app picks it up with a version bump.
 | `appkit.keyvault` | Secret resolution (environment, then `.env`, then Key Vault) and the Azure credential | `azure` |
 | `appkit.secretmanager` | The same `resolve` / `resolve_optional` against Google Secret Manager (`projects/<project>/secrets/<name>/versions/latest`), with `google.auth.default()`'s credentials: the metadata server on Cloud Run, Application Default Credentials locally. PermissionDenied always raises, so every optional secret's container must exist; one with no version is None | `gcp` |
 | `appkit.backup` | The nightly age-encrypted copy of each document to Cloudflare R2, verified by restoring it | `backup` |
+| `appkit.restore` | The way back from that copy: one command turns downloaded backups into the app's local files (see [Restoring a backup](#restoring-a-backup)): `Restore(files, remote=)`, with `run` | `backup` |
 | `appkit.integrity` | Does a stored document survive this code's rewrite (`roundtrip`), and pass the app's own consistency `check`? `require` raises `IntegrityError`, naming JSON paths but never values | none |
 | `appkit.selfcheck` | The post-deploy check loop, plus secret, backup and integrity checks | none |
 | `appkit.testing` | Browser tests: `live_server` runs the app on a free port, `log_in` signs in through `/login`, `watch_console` collects console errors (a CSP block is one), and `require_browser` skips without Chromium locally but fails under CI. In the app's dev extra, not its runtime | `e2e` |
@@ -47,7 +48,7 @@ skips a PEP 508 direct reference.
 
 Extras: `web` (FastAPI) for `csrf`, `googlesignin`, `headers`,
 `microsoftsignin` and `passcode`, `azure` for `keyvault`,
-`gcp` for `secretmanager`, `backup` for running a backup, `mcp` for `mcp`. The
+`gcp` for `secretmanager`, `backup` for running a backup or a restore, `mcp` for `mcp`. The
 core has no dependencies, so a batch job that only resolves secrets takes
 `appkit[azure]` (or `appkit[gcp]`) and no web framework.
 
@@ -168,6 +169,47 @@ microsoft = MicrosoftSignIn(
 - Register `<base URL>/login/microsoft/callback` as a *Web* redirect URI.
 - A gate takes one provider: a second `MicrosoftSignIn` or `GoogleSignIn` on it
   replaces the first one's list.
+
+## Restoring a backup
+
+`appkit.restore` needs only the downloaded `.age` files and the owner's key, for
+when the app's cloud is gone. An app declares its files once and calls `run` from
+its CLI:
+
+```python
+from appkit.restore import LocalFile, Restore
+
+RESTORE = Restore(
+    [
+        LocalFile(
+            "finances.json",
+            "a finances document",
+            "pots",
+            store.local_path,
+            integrity.parse,
+            dump=integrity.dump,
+            check=integrity.check,
+        )
+    ],
+    remote=lambda: "STATE_BUCKET" if settings().state_bucket else "",
+)
+
+RESTORE.run({"finances.json": args.file}, force=args.force)  # the exit code
+```
+
+- The key is asked for at a hidden prompt, and is never logged. Without a terminal
+  that can hide it, the restore stops before reading it.
+- It returns 1, with every local file as it was, when `remote` names a variable
+  (the app isn't using local files), a local file exists and `force` is off, or any
+  backup can't be read, opened or parsed, or lacks the top-level key its `LocalFile`
+  names (`pots` above).
+- Several files are all written or none are. Leaving out one with `required=False`
+  deletes the old local copy, which counts as an existing file for `force`.
+- Broken `check` rules, and fields this release would drop, are warnings: the
+  backup is still restored, byte for byte.
+- The message for an existing file names `--force`, so give the CLI that flag.
+- Gitignore `<local file>*` for each file (`.finances.json*`), not just its name: a
+  killed run can leave decrypted `.tmp` and `.old` files beside it.
 
 ## MCP
 
