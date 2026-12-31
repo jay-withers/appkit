@@ -23,6 +23,11 @@ def test_non_web_modules_import_without_fastapi_or_the_mcp_sdk() -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_restore_loads_pyrage_only_when_it_runs() -> None:
+    result = run('import sys\nsys.modules["pyrage"] = None\nimport appkit.restore\n')
+    assert result.returncode == 0, result.stderr
+
+
 def test_web_modules_do_need_fastapi() -> None:
     """The probe is real: it does break the modules that import FastAPI."""
     result = run(PROBE.replace("appkit.selfcheck", "appkit.selfcheck, appkit.headers"))
