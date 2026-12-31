@@ -345,6 +345,31 @@ def test_ctrl_c_during_the_swap_leaves_the_old_files(
     assert world.local() == before
 
 
+def test_a_second_ctrl_c_keeps_the_only_copy_of_the_old_file(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.log.write_bytes(OLD)
+    world.chat.write_bytes(OLD)
+    log, chat = world.sealed("log", LOG), world.sealed("chat", CHAT)
+    real, calls = pathlib.Path.replace, 0
+
+    def interrupted(path: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+        nonlocal calls
+        calls += 1
+        if calls == 3:  # the first step of putting things back
+            raise KeyboardInterrupt
+        moved = real(path, target)
+        if calls == 2:
+            raise KeyboardInterrupt
+        return moved
+
+    monkeypatch.setattr(pathlib.Path, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        world.run(log, chat, force=True)
+    kept = sorted(raw for name, raw in world.local().items() if name.endswith(".old"))
+    assert kept == [OLD, OLD]
+
+
 def test_a_file_that_cannot_be_put_back_does_not_stop_the_others(
     world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

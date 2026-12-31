@@ -194,13 +194,18 @@ def _write_all(contents: Mapping[pathlib.Path, bytes | None]) -> None:
             else:
                 _beside(path, ".tmp").replace(path)
     except BaseException:
-        for path in changing:
-            _put_back(path, olds)
+        for path in list(changing):
+            if _put_back(path, olds.get(path)):
+                changing.remove(path)
         raise
+    else:
+        changing.clear()
     finally:
         for path in contents:
             _beside(path, ".tmp").unlink(missing_ok=True)
-        for old in olds.values():
+        for path, old in olds.items():
+            if path in changing:
+                continue  # not put back, so this is the only copy
             try:
                 old.unlink(missing_ok=True)
             except OSError as exc:
@@ -221,10 +226,8 @@ def _set_aside(path: pathlib.Path, old: pathlib.Path) -> None:
         _stage(old, path.read_bytes())
 
 
-def _put_back(path: pathlib.Path, olds: dict[pathlib.Path, pathlib.Path]) -> None:
-    """Undo a change to `path`. An old file that won't go back is left out of `olds`,
-    so it isn't deleted."""
-    old = olds.get(path)
+def _put_back(path: pathlib.Path, old: pathlib.Path | None) -> bool:
+    """Undo a change to `path`; whether that worked."""
     try:
         if old:
             old.replace(path)
@@ -232,10 +235,11 @@ def _put_back(path: pathlib.Path, olds: dict[pathlib.Path, pathlib.Path]) -> Non
             path.unlink(missing_ok=True)
     except OSError as exc:
         if old:
-            del olds[path]
             logger.error("restore: can't put %s back: the old one is at %s", path, old)
         else:
             logger.error("restore: can't delete the new %s: %s", path, exc.strerror)
+        return False
+    return True
 
 
 def _beside(path: pathlib.Path, suffix: str) -> pathlib.Path:
