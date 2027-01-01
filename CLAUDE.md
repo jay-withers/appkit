@@ -12,8 +12,7 @@ passcode gate (`passcode`), Google or Microsoft sign-in beside it
 read-only MCP server and its bearer-token gate
 (`mcp`), secret resolution (`keyvault` for Key Vault,
 `secretmanager` for Google Secret Manager), the nightly R2
-backup (`backup`) and the restore from it (`restore`), the selfcheck loop (`selfcheck`), traces
-and logs over OTLP (`telemetry`), errors to Sentry (`sentry`) and the browser-test helpers
+backup (`backup`) and the restore from it (`restore`), the selfcheck loop (`selfcheck`), errors to Sentry (`sentry`) and the browser-test helpers
 the apps' `tests/e2e/` use (`testing`). README.md has the table and
 how an app pins it. Built on template-repo-base, whose tooling notes follow.
 
@@ -24,7 +23,7 @@ how an app pins it. Built on template-repo-base, whose tooling notes follow.
   sweep.
 - A fix gets a regression test here.
 - Never log a secret's value. Import the Azure and Google Cloud SDKs,
-  OpenTelemetry, the Sentry SDK, boto3 and pyrage inside functions only, never at module level (an app's pure
+  the Sentry SDK, boto3 and pyrage inside functions only, never at module level (an app's pure
   code and tests must not need them).
 - appkit reads an app's settings through the protocols (`PasscodeSettings`,
   `MicrosoftSettings`, `BackupSettings`), and calls the app's `settings()` and
@@ -143,9 +142,6 @@ them again.
 - `/mcp` has the SDK's DNS-rebinding protection off: it guards an
   unauthenticated server on localhost, every request here needs a token no
   browser holds, and a host list would have to track every app's domains.
-- `appkit.telemetry` reads and sends no trace headers: a caller's could turn our
-  sampling off or join our traces to theirs, and the hosts we call are mostly third
-  parties. Revisit if one of our apps calls another.
 - `appkit.sentry` uses none of the SDK's integrations and never calls
   `sentry_sdk.init`: they add request data, local variables and breadcrumbs, and a
   global client would send whatever another library captures.

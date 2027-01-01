@@ -19,8 +19,6 @@ from pathlib import PurePath
 from types import FrameType, TracebackType
 from typing import TYPE_CHECKING, Any
 
-from ._loggers import reaches
-
 if TYPE_CHECKING:
     from sentry_sdk.types import Event, Hint
 
@@ -127,7 +125,7 @@ def configure(
     names.add("appkit")
     # All looked up first, which is what links each to its parents.
     for named in [logging.getLogger(name) for name in names]:
-        if not reaches(named, names):
+        if not _reaches(named, names):
             named.addHandler(handler)
     _hook_uncaught(reporter)
     # A server flushes at the end of its lifespan, and a second wait could outlast its host's.
@@ -288,6 +286,15 @@ def _cause(values: list[dict[str, Any]]) -> tuple[object, ...]:
         )
         for value in values
     )
+
+
+def _reaches(child: logging.Logger, names: set[str]) -> bool:
+    """Whether `child`'s lines already go up to one of the named loggers."""
+    while child.propagate and child.parent:
+        child = child.parent
+        if child.name in names:
+            return True
+    return False
 
 
 class _Handler(logging.Handler):
