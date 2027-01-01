@@ -20,9 +20,9 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsSer
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.trace.v1.trace_pb2 import Span, Status
 
-from appkit import googlesignin, microsoftsignin, telemetry
+from appkit import googlesignin, headers, microsoftsignin, telemetry
 
-NAMES = ("shop", "shop.api", "opentelemetry", "urllib3")
+NAMES = ("shop", "shop.api", "shop.api.db", "appkit", "opentelemetry", "urllib3")
 KEY = "Basic c2VjcmV0LWtleQ=="
 
 
@@ -126,6 +126,7 @@ def reset(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     for provider in telemetry._providers:
         provider.shutdown()
     telemetry._providers = ()
+    telemetry._requests_traced = False
 
 
 def configure(url: str, **changed: Any) -> bool:
@@ -389,6 +390,8 @@ URL = "https://api.example.com/v1/items?key=url-secret&q=it's-secret"
         f"read failed: '{URL}'",
         "Max retries exceeded with url: /v1/items?key=url-secret (Caused by x)",
         "redirected to https://api.example.com/v1/items?url-secret",
+        "came back to https://api.example.com/v1/items#access_token=url-secret",
+        "GET https://alice:url-secret@api.example.com/v1/items",
     ],
 )
 def test_a_logged_urls_query_string_is_not_exported(receiver: Receiver, line: str) -> None:
@@ -397,6 +400,14 @@ def test_a_logged_urls_query_string_is_not_exported(receiver: Receiver, line: st
     ((_, record),) = receiver.logs()
     assert "/v1/items" in record.body.string_value
     assert "secret" not in receiver.raw()
+
+
+def test_text_that_only_looks_like_a_url_part_is_kept(receiver: Receiver) -> None:
+    line = "really? see #12 (#13), mail bob@example.com"
+    configure(receiver.url)
+    logging.getLogger("shop").warning(line)
+    ((_, record),) = receiver.logs()
+    assert record.body.string_value == line
 
 
 def test_an_exported_exception_has_its_types_and_frames_but_no_messages(
@@ -461,6 +472,8 @@ def test_a_bad_format_string_does_not_raise(
         {"headers": {}},
         {"headers": {"Authorization": ""}},
         {"headers": {"Authorization": KEY, "api-key": " \n"}},
+        {"headers": {"Authorization": "Basic "}},
+        {"headers": {"Authorization": "bearer"}},
     ],
 )
 def test_without_an_endpoint_or_a_key_nothing_is_set_up(
@@ -593,3 +606,74 @@ def test_another_librarys_spans_are_not_exported(receiver: Receiver) -> None:
     with trace.get_tracer("mcp-python-sdk").start_as_current_span("tools/call"):
         pass
     assert receiver.spans() == []
+
+
+def test_a_crash_behind_the_security_headers_sends_its_type_and_template(
+    receiver: Receiver, make_client: Callable[[FastAPI], TestClient]
+) -> None:
+    def broken(order: str) -> None:
+        raise ValueError(f"cannot read {order}")
+
+    router = APIRouter(prefix="/orders")
+    router.add_api_route("/{order}", broken)
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+    headers.install(app)
+    configure(receiver.url, loggers=["shop", "appkit"])
+    assert make_client(app).get("/v1/orders/alice-17").status_code == 500
+
+    (span,) = receiver.spans()
+    assert attributes(span)["error.type"] == "ValueError"
+    ((_, record),) = receiver.logs()
+    assert record.body.string_value == "unhandled error on GET /v1/orders/{order}"
+    assert "alice-17" not in receiver.raw()
+
+
+def test_a_route_without_a_path_does_not_export_the_one_asked_for(
+    receiver: Receiver, make_client: Callable[[FastAPI], TestClient]
+) -> None:
+    site = FastAPI()
+    site.add_api_route("/orders/{order}", lambda order: order)
+    app = FastAPI()
+    app.host("shop.example.com", site)
+    configure(receiver.url)
+    client = make_client(app)
+    client.get("/orders/alice-17", headers={"Host": "shop.example.com"})
+    (span,) = receiver.spans()
+    assert span.name == "GET"
+    assert "alice-17" not in receiver.raw()
+
+
+@pytest.mark.parametrize("cut", ["shop.api", "shop.api.db"])
+def test_a_named_logger_that_does_not_propagate_is_exported_once(
+    receiver: Receiver, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    monkeypatch.setattr(logging.getLogger(cut), "propagate", False)
+    configure(receiver.url, loggers=["shop.api.db", "shop"])
+    logging.getLogger("shop.api.db").warning("hello")
+    logging.getLogger("shop").warning("hello")
+    assert sorted(name for name, _ in receiver.logs()) == ["shop", "shop.api.db"]
+
+
+def test_an_app_something_else_instrumented_is_warned_about(
+    receiver: Receiver, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = FastAPI()
+    FastAPIInstrumentor.instrument_app(app)
+    configure(receiver.url)
+    telemetry.instrument(app)
+    FastAPIInstrumentor.uninstrument_app(app)
+    assert "already instrumented the app" in caplog.text
+    assert "already instrumented requests" not in caplog.text
+
+
+def test_requests_something_else_instrumented_is_warned_about(
+    receiver: Receiver,
+    make_client: Callable[[FastAPI], TestClient],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    RequestsInstrumentor().instrument()
+    configure(receiver.url)
+    make_client(FastAPI())
+    assert "already instrumented requests" in caplog.text
+    assert "already instrumented the app" not in caplog.text

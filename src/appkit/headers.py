@@ -25,6 +25,8 @@ STATIC_HEADERS = {
     "Cross-Origin-Embedder-Policy": "require-corp",
 }
 
+_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
 
 def content_security_policy(nonce: str, form_action: tuple[str, ...] = ()) -> str:
     return "; ".join(
@@ -52,10 +54,22 @@ def install(app: FastAPI) -> None:
         request.state.csp_nonce = nonce
         try:
             response = await call_next(request)
-        except Exception:
+        except Exception as exc:
             # ServerErrorMiddleware sits outside this one, so its 500 would lack the headers.
-            logger.exception("unhandled error on %s %s", request.method, request.url.path)
+            method = request.method if request.method in _METHODS else "another method"
+            logger.exception("unhandled error on %s %s", method, _route(request))
+            # Set by appkit.telemetry, which can't see an exception that stops here.
+            if record := request.scope.get("appkit.record_exception"):
+                record(exc)
             response = PlainTextResponse("Internal Server Error", status_code=500)
         response.headers.update(STATIC_HEADERS)
         response.headers["Content-Security-Policy"] = content_security_policy(nonce, form_action)
         return response
+
+
+def _route(request: Request) -> str:
+    """The matched route's template, as the path itself can hold personal data."""
+    # An included router's route has its path without the prefix; FastAPI's context has both.
+    included = request.scope.get("fastapi", {}).get("effective_route_context")
+    route = request.scope.get("route")
+    return getattr(included, "path", "") or getattr(route, "path", "") or "(route unknown)"

@@ -74,6 +74,7 @@ mcp = [
     { name = "mcp" },
 ]
 otel = [
+    { name = "fastapi" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-instrumentation-fastapi" },
     { name = "opentelemetry-instrumentation-requests" },
@@ -90,6 +91,7 @@ requires-dist = [
     { name = "azure-keyvault-secrets", marker = "extra == 'azure'", specifier = ">=4.9" },
     { name = "boto3", marker = "extra == 'backup'", specifier = ">=1.44" },
     { name = "boto3-stubs", extras = ["s3"], marker = "extra == 'dev'", specifier = ">=1.44" },
+    { name = "fastapi", marker = "extra == 'otel'", specifier = ">=0.137.2" },
     { name = "fastapi", marker = "extra == 'web'", specifier = ">=0.115" },
     { name = "google-cloud-secret-manager", marker = "extra == 'gcp'", specifier = ">=2.20" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=0.28" },

@@ -72,6 +72,33 @@ def test_an_unhandled_error_still_carries_the_headers(client):
     assert "content-security-policy" in response.headers
 
 
+@pytest.mark.parametrize(
+    ("method", "path", "logged"),
+    [
+        ("GET", "/orders/alice-17", "unhandled error on GET /orders/{order}"),
+        ("SECRET", "/orders/alice-17", "unhandled error on another method /orders/{order}"),
+        ("GET", "/early/alice-17", "unhandled error on GET (route unknown)"),
+    ],
+)
+def test_an_unhandled_error_logs_the_route_and_not_the_path(caplog, method, path, logged):
+    def broken(order: str) -> None:
+        raise RuntimeError("boom")
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def early(request: Request, call_next):
+        if request.url.path.startswith("/early"):
+            raise RuntimeError("boom")
+        return await call_next(request)
+
+    headers.install(app)
+    app.add_api_route("/orders/{order}", broken, methods=["GET", "SECRET"])
+    assert TestClient(app).request(method, path).status_code == 500
+    (record,) = (r for r in caplog.records if r.name == "appkit.headers")
+    assert record.getMessage() == logged
+
+
 def test_form_action_defaults_to_self(client):
     assert "form-action 'self';" in client.get("/").headers["content-security-policy"]
 

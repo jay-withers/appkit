@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
     from opentelemetry.sdk.logs import LoggerProvider
     from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.trace import Span
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 # Probes, and the sign-in callbacks.
@@ -32,6 +33,7 @@ _STATUS = "http.response.status_code"
 logger = logging.getLogger(__name__)
 
 _providers: tuple[Any, ...] = ()
+_requests_traced = False
 
 
 def configure(
@@ -56,7 +58,8 @@ def configure(
     if _providers:
         return True
     sent = {name: value.strip() for name, value in headers.items()}
-    if not endpoint or not sent or not all(sent.values()):
+    # A bare scheme is what f"Basic {key}" makes of an empty key.
+    if not endpoint or not sent or {v.lower() for v in sent.values()} & {"", "basic", "bearer"}:
         return False
     # requests would refuse one with an error that quotes it, which the exporter logs.
     if bad := [name for name, value in sent.items() if not re.fullmatch(r"[ -~]+", value)]:
@@ -91,17 +94,28 @@ def configure(
         BatchLogRecordProcessor(OTLPLogExporter(f"{base}/v1/logs", headers=sent))
     )
     handler = _Handler(logs)
-    for name in names:
-        # A parent gets its children's lines already.
-        if not any(name.startswith(f"{other}.") for other in names):
-            logging.getLogger(name).addHandler(handler)
+    # All looked up first, which is what links each to its parents.
+    for named in [logging.getLogger(name) for name in names]:
+        if not _reaches(named, names):
+            named.addHandler(handler)
 
     _providers = (traces, logs)
     return True
 
 
+def _reaches(child: logging.Logger, names: set[str]) -> bool:
+    """Whether `child`'s lines already go up to one of the named loggers."""
+    while child.propagate and child.parent:
+        child = child.parent
+        if child.name in names:
+            return True
+    return False
+
+
 def instrument(app: FastAPI) -> None:
     """Trace `app`'s requests and every `requests` call. Call it before the app starts."""
+    global _requests_traced
+
     if not _providers:
         return
 
@@ -110,16 +124,27 @@ def instrument(app: FastAPI) -> None:
 
     if not RequestsInstrumentor().is_instrumented_by_opentelemetry:
         RequestsInstrumentor().instrument(tracer_provider=_providers[0])
+        _requests_traced = True
+    elif not _requests_traced:
+        logger.warning("outbound calls aren't traced: something else already instrumented requests")
     if getattr(app, "_is_instrumented_by_opentelemetry", False):
+        if not any(added.cls is _QuietProbes for added in app.user_middleware):
+            logger.warning("requests aren't traced: something else already instrumented the app")
         return
     FastAPIInstrumentor.instrument_app(
         app,
         tracer_provider=_providers[0],
+        server_request_hook=_offer_recorder,
         # Anchored past the host, which can be health.example.com.
         excluded_urls=f"^[a-z]+://[^/]*{_UNTRACED}$",
         exclude_spans=["receive", "send"],
     )
     app.add_middleware(_QuietProbes)
+
+
+def _offer_recorder(span: Span, scope: Scope) -> None:
+    # For appkit.headers, which turns an exception into a response before the span sees it.
+    scope["appkit.record_exception"] = span.record_exception
 
 
 def flush(timeout_millis: int = 5_000) -> None:
@@ -165,16 +190,17 @@ class _Handler(logging.Handler):
                 # DEBUG, INFO, WARNING, ERROR and CRITICAL are 10 to 50, and 5 to 21 here.
                 severity_number=SeverityNumber(min(max(record.levelno // 10, 0), 5) * 4 + 1),
                 severity_text=record.levelname,
-                body=_without_queries(record.getMessage()),
+                body=_cleaned(record.getMessage()),
                 attributes=_exception(record),
             )
         except Exception:
             self.handleError(record)
 
 
-def _without_queries(text: str) -> str:
+def _cleaned(text: str) -> str:
+    """`text` without the query, fragment or login of any URL in it."""
     # Loose, and not only after a host: urllib3 names a URL by its path alone.
-    return re.sub(r"\?[^\s\"<>]+", "", text)
+    return re.sub(r"""(?<=//)[^/?\#\s"<>]*@|\?[^\s"<>]+|(?<=[^\s(\[])\#[^\s"<>]+""", "", text)
 
 
 def _exception(record: logging.LogRecord) -> dict[str, str]:
@@ -190,7 +216,7 @@ def _exception(record: logging.LogRecord) -> dict[str, str]:
         exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
     return {
         "exception.type": kind,
-        "exception.stacktrace": _without_queries("\ncaused by ".join(parts)),
+        "exception.stacktrace": _cleaned("\ncaused by ".join(parts)),
     }
 
 

@@ -281,13 +281,16 @@ telemetry.configure(
     version=os.environ.get("IMAGE_TAG", "unknown"),
     cloud="gcp",
     endpoint="https://otlp.example.com/otlp",  # /v1/traces and /v1/logs are added
-    headers={"Authorization": f"Basic {key}"},  # whatever the endpoint asks for
+    headers={"api-key": key},  # whatever the endpoint asks for
     loggers=["my_app", "appkit"],
 )
 app = create_app()
 telemetry.instrument(app)  # before the app starts
 ```
 
+- `otel` can't be combined with `azure-monitor-opentelemetry`, whose current
+  releases pin an older SDK: uv silently downgrades that package to one that fails
+  to import. An app moving over drops it in the same PR.
 - With no endpoint, no headers or an empty header value, `configure` returns
   False and the rest does nothing, so development and tests need no settings.
   Use a write-only key.
@@ -301,7 +304,7 @@ telemetry.instrument(app)  # before the app starts
 - Probes (`/healthz`, `/readyz`, `/health`, `/ready`) and sign-in callbacks
   aren't traced, nor are the calls they make.
 - A log line has its message, level, logger and trace, and an exception's types
-  and stack frames without their messages. Query strings are cut from URLs, but
+  and stack frames without their messages. Query strings, fragments and logins are cut from URLs, but
   the rest of a message is sent as written, so don't log what shouldn't leave.
 - Trace headers are neither read from callers nor sent to other hosts, so a
   trace covers one app. This is set for the whole process.
