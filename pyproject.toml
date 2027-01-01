@@ -24,6 +24,16 @@ backup = [
   "boto3>=1.44",
 ]
 mcp = ["mcp>=2,<3"]
+otel = [
+  # Older ones make the instrumentation export the path asked for when a route has no template.
+  "fastapi>=0.137.2",
+  # 1.46: where the SDK's log classes became public.
+  "opentelemetry-sdk>=1.46",
+  "opentelemetry-exporter-otlp-proto-http>=1.46",
+  "opentelemetry-instrumentation-fastapi>=0.67b0",
+  "opentelemetry-instrumentation-requests>=0.67b0",
+  "requests>=2.31",
+]
 # httpx2: starlette's TestClient deprecated httpx, which `filterwarnings = ["error"]` fails on.
 dev = [
   "pytest>=8.3",

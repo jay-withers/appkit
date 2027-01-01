@@ -53,3 +53,19 @@ def test_microsoft_sign_in_needs_only_the_web_extra() -> None:
     probe = 'import sys\nsys.modules["azure"] = None\nsys.modules["mcp"] = None\n'
     result = run(probe + "import appkit.microsoftsignin\n")
     assert result.returncode == 0, result.stderr
+
+
+def test_telemetry_without_a_key_needs_no_opentelemetry() -> None:
+    probe = """
+import sys
+sys.modules["opentelemetry"] = sys.modules["fastapi"] = None
+from appkit import telemetry
+on = telemetry.configure(
+    service="s", version="v", cloud="gcp", endpoint="https://x", headers={}, loggers=["s"]
+)
+assert not on
+telemetry.instrument(None)
+telemetry.flush()
+"""
+    result = run(probe)
+    assert result.returncode == 0, result.stderr

@@ -21,6 +21,7 @@ and each app picks it up with a version bump.
 | `appkit.restore` | The way back from that copy: one command turns downloaded backups into the app's local files (see [Restoring a backup](#restoring-a-backup)): `Restore(files, remote=)`, with `run` | `backup` |
 | `appkit.integrity` | Does a stored document survive this code's rewrite (`roundtrip`), and pass the app's own consistency `check`? `require` raises `IntegrityError`, naming JSON paths but never values | none |
 | `appkit.selfcheck` | The post-deploy check loop, plus secret, backup and integrity checks | none |
+| `appkit.telemetry` | Traces and logs sent to an OTLP/HTTP endpoint, with nothing personal in them (see [Telemetry](#telemetry)): `configure(service=, version=, cloud=, endpoint=, headers=, loggers=)`, `instrument(app)` and `flush()` | `otel` |
 | `appkit.testing` | Browser tests: `live_server` runs the app on a free port, `log_in` signs in through `/login`, `watch_console` collects console errors (a CSP block is one), and `require_browser` skips without Chromium locally but fails under CI. In the app's dev extra, not its runtime | `e2e` |
 
 Each app keeps what is really its own: its `Settings` class, its list of
@@ -48,8 +49,8 @@ skips a PEP 508 direct reference.
 
 Extras: `web` (FastAPI) for `csrf`, `googlesignin`, `headers`,
 `microsoftsignin` and `passcode`, `azure` for `keyvault`,
-`gcp` for `secretmanager`, `backup` for running a backup or a restore, `mcp` for `mcp`. The
-core has no dependencies, so a batch job that only resolves secrets takes
+`gcp` for `secretmanager`, `backup` for running a backup or a restore, `mcp` for `mcp`,
+`otel` for `telemetry`. The core has no dependencies, so a batch job that only resolves secrets takes
 `appkit[azure]` (or `appkit[gcp]`) and no web framework.
 
 The repo is public, so this needs no token. uv fetches a git source with the
@@ -267,6 +268,47 @@ def create_app() -> FastAPI:
   its total and, when cut, the `offset` that gets the rest; `to_json(page)` is
   what the tool returns.
 
+## Telemetry
+
+`appkit.telemetry` sends an app's traces and logs straight to any OTLP/HTTP
+endpoint, with no collector.
+
+```python
+from appkit import telemetry
+
+telemetry.configure(
+    service="my-app",
+    version=os.environ.get("IMAGE_TAG", "unknown"),
+    cloud="gcp",
+    endpoint="https://otlp.example.com/otlp",  # /v1/traces and /v1/logs are added
+    headers={"api-key": key},  # whatever the endpoint asks for
+    loggers=["my_app", "appkit"],
+)
+app = create_app()
+telemetry.instrument(app)  # before the app starts
+```
+
+- `otel` can't be combined with `azure-monitor-opentelemetry`, whose current
+  releases pin an older SDK: uv silently downgrades that package to one that fails
+  to import. An app moving over drops it in the same PR.
+- With no endpoint, no headers or an empty header value, `configure` returns
+  False and the rest does nothing, so development and tests need no settings.
+  Use a write-only key.
+- Call `telemetry.flush()` at the end of the app's lifespan, and before a job
+  exits: nothing else sends what is still buffered. It takes 5 seconds at most
+  by default, inside Cloud Run's 10 after SIGTERM.
+- A request's span has its method, route template (`/orders/{order}`, never the
+  path asked for), status, timing and, when it failed, the exception's type. An
+  outbound `requests` call has its host, method, status and timing. Everything
+  else is left out, and a new field needs adding to the allowlist in `_allowed`.
+- Probes (`/healthz`, `/readyz`, `/health`, `/ready`) and sign-in callbacks
+  aren't traced, nor are the calls they make.
+- A log line has its message, level, logger and trace, and an exception's types
+  and stack frames without their messages. Query strings, fragments and logins are cut from URLs, but
+  the rest of a message is sent as written, so don't log what shouldn't leave.
+- Trace headers are neither read from callers nor sent to other hosts, so a
+  trace covers one app. This is set for the whole process.
+
 ## Developing
 
 Once per machine, set up the tools with
@@ -294,5 +336,5 @@ A change here reaches every app on its next bump, so:
 - **Every fix gets a regression test here.** The apps' own tests keep
   covering how they use appkit.
 - **Nothing logs a secret's value**, and nothing imports the Azure or Google
-  Cloud SDKs, boto3 or pyrage at module level: an app's pure code and tests
+  Cloud SDKs, OpenTelemetry, boto3 or pyrage at module level: an app's pure code and tests
   must not need them.
