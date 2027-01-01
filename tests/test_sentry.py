@@ -100,6 +100,10 @@ def crash[E: BaseException](exc: E) -> E:
         return exc
 
 
+def crash_in_library() -> None:
+    raise RuntimeError
+
+
 @pytest.fixture
 def client() -> TestClient:
     app = FastAPI()
@@ -316,6 +320,66 @@ def test_the_same_type_raised_elsewhere_has_its_own_share(wire: Wire) -> None:
         log.error("failed", exc_info=crash(ValueError()))
     log.error("failed", exc_info=elsewhere())
     assert len(wire.events()) == 6
+
+
+def test_groups_with_different_members_have_their_own_shares(wire: Wire) -> None:
+    configure()
+    log = logging.getLogger("shop")
+    for member in [KeyError()] * 10 + [ValueError()]:
+        log.error("failed", exc_info=crash(ExceptionGroup("", [crash(member)])))
+    assert len(wire.events()) == 6
+
+
+def test_failures_while_handling_the_same_error_have_their_own_shares(wire: Wire) -> None:
+    def second() -> None:
+        raise RuntimeError
+
+    def handling(fail: Callable[[], object]) -> Exception:
+        try:
+            try:
+                raise KeyError
+            except KeyError:
+                fail()
+        except RuntimeError as exc:
+            return exc
+        raise AssertionError
+
+    configure()
+    log = logging.getLogger("shop")
+    for fail in [lambda: crash_in_library()] * 10 + [second]:
+        log.error("failed", exc_info=handling(fail))
+    assert len(wire.events()) == 6
+
+
+def test_two_callers_of_one_library_function_have_their_own_shares(wire: Wire) -> None:
+    app: dict[str, Any] = {"__name__": "shop.tools", "library": crash_in_library}
+    exec("def one():\n    library()\ndef two():\n    library()\n", app)  # noqa: S102
+
+    def failed(tool: str) -> Exception:
+        try:
+            app[tool]()
+        except RuntimeError as exc:
+            return exc
+        raise AssertionError
+
+    configure()
+    log = logging.getLogger("shop")
+    for tool in ["one"] * 10 + ["two"]:
+        log.error("failed", exc_info=failed(tool))
+    assert len(wire.events()) == 6
+
+
+def test_one_line_with_many_causes_leaves_room_for_others(wire: Wire) -> None:
+    configure()
+    log = logging.getLogger("shop")
+    for name in "abcdef":
+        for _ in range(5):
+            wrapper = RuntimeError()
+            wrapper.__cause__ = type(name, (Exception,), {})()
+            log.error("job failed", exc_info=wrapper)
+    assert len(wire.events()) == 10
+    log.error("something else")
+    assert len(wire.events()) == 11
 
 
 def test_an_exception_that_is_its_own_cause_is_still_sent(wire: Wire) -> None:
