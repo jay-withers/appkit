@@ -64,6 +64,22 @@ def test_a_not_found_carries_the_headers(client):
     assert response.headers["x-frame-options"] == "DENY"
 
 
+def test_an_exception_that_cannot_be_printed_still_gets_the_headers():
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no text")
+
+    def broken() -> None:
+        raise Unprintable
+
+    app = FastAPI()
+    app.add_api_route("/broken", broken)
+    headers.install(app)
+    response = TestClient(app).get("/broken")
+    assert response.status_code == 500
+    assert "Content-Security-Policy" in response.headers
+
+
 def test_an_unhandled_error_still_carries_the_headers(client):
     """ServerErrorMiddleware would otherwise send a bare 500."""
     response = client.get("/boom")

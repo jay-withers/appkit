@@ -57,7 +57,7 @@ def install(app: FastAPI) -> None:
         request.state.csp_nonce = nonce
         try:
             response = await call_next(request)
-        except Exception as exc:
+        except Exception:
             # ServerErrorMiddleware sits outside this one, so its 500 would lack the headers.
             method, route = _method(request.scope), _route(request.scope)
             logger.exception(
@@ -66,9 +66,6 @@ def install(app: FastAPI) -> None:
                 route,
                 extra={"appkit_route": f"{method} {route}"},
             )
-            # Set by appkit.telemetry, which can't see an exception that stops here.
-            if record := request.scope.get("appkit.record_exception"):
-                record(exc)
             response = PlainTextResponse("Internal Server Error", status_code=500)
         response.headers.update(STATIC_HEADERS)
         response.headers["Content-Security-Policy"] = content_security_policy(nonce, form_action)
