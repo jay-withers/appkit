@@ -74,7 +74,7 @@ def reset(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(sys, "excepthook", lambda *args: None)
     monkeypatch.setattr(threading, "excepthook", lambda args: None)
     before = {name: list(logging.getLogger(name).handlers) for name in NAMES}
-    monkeypatch.setattr(sentry, "_no_wait_until", 0.0)
+    monkeypatch.setattr(sentry, "_no_wait_until", 0.0, raising=False)
     yield
     for name, handlers in before.items():
         logging.getLogger(name).handlers = handlers
@@ -677,20 +677,25 @@ def test_errors_at_once_wait_together_and_need_no_free_worker(wire: Wire, busy: 
         await _get(app, f"/{number}", lambda message: None)
         return time.monotonic() - started
 
-    async def all_at_once() -> list[float]:
+    async def all_at_once() -> tuple[list[float], float]:
         workers = anyio.to_thread.current_default_thread_limiter()
         if busy:
             workers.total_tokens = 1
             await workers.acquire()
         try:
             async with asyncio.timeout(8):
-                return await asyncio.gather(*[timed(number) for number in range(4)])
+                waits = await asyncio.gather(*[timed(number) for number in range(4)])
+            started = time.monotonic()
+            sentry.flush(300)
+            return waits, time.monotonic() - started
         finally:
             release.set()
 
     wire.answer = lambda: 200 if release.wait(30) else 500
     configure()
-    assert max(asyncio.run(all_at_once())) < 2.8
+    waits, flush = asyncio.run(all_at_once())
+    assert max(waits) < 2.8
+    assert flush < 1.5
     assert len(wire.events()) == 4
 
 

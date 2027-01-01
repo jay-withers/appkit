@@ -90,6 +90,7 @@ logger = logging.getLogger(__name__)
 _reporter: _Reporter | None = None
 _unsent: ContextVar[list[bool] | None] = ContextVar("appkit_unsent", default=None)
 _no_wait_until = -math.inf
+_turn = threading.Lock()
 
 
 def configure(
@@ -195,11 +196,23 @@ async def sent(unsent: list[bool]) -> None:
     # A limiter of its own, as the app's worker threads can all be busy.
     alone = anyio.CapacityLimiter(1)
     with suppress(Exception), anyio.move_on_after(_WAIT_SECONDS) as wait:
-        # Just over, so the wait ends first, yet a flush at shutdown isn't held up behind it.
-        limit = int(_WAIT_SECONDS * 1000) + 100
-        await anyio.to_thread.run_sync(flush, limit, abandon_on_cancel=True, limiter=alone)
+        await anyio.to_thread.run_sync(_flush_in_turn, abandon_on_cancel=True, limiter=alone)
     if wait.cancelled_caught:
         _no_wait_until = time.monotonic() + _NO_WAIT_SECONDS
+
+
+def _flush_in_turn() -> None:
+    """Flush, or give up soon after the response that waited has.
+
+    The SDK's flushes queue for its lock whatever their timeouts, which would hold up the one
+    at shutdown.
+    """
+    deadline = time.monotonic() + _WAIT_SECONDS + 0.1
+    if _turn.acquire(timeout=_WAIT_SECONDS):
+        try:
+            flush(max(0, int((deadline - time.monotonic()) * 1000)))
+        finally:
+            _turn.release()
 
 
 def _hook_uncaught(reporter: _Reporter) -> None:
