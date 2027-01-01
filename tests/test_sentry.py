@@ -542,7 +542,40 @@ def test_a_dead_endpoint_raises_nothing(
     assert caplog.messages == ["unhandled error on POST /orders/{order}"]
 
 
-def test_a_hanging_endpoint_delays_neither_a_request_nor_a_flush_past_its_limit(
+def test_an_error_is_sent_before_its_response_ends(wire: Wire) -> None:
+    """Cloud Run stops giving an app CPU as soon as it has answered."""
+    app = FastAPI()
+    headers.install(app)
+
+    @app.get("/crashed")
+    def crashed() -> None:
+        raise ValueError
+
+    @app.get("/logged")
+    def logged() -> StreamingResponse:
+        logging.getLogger("shop").error("tool failed")
+        return StreamingResponse(iter(["one", "two"]))
+
+    @app.get("/fine")
+    def fine() -> None: ...
+
+    def slow() -> int:
+        time.sleep(0.2)
+        return 200
+
+    wire.answer = slow
+    configure()
+    client = TestClient(app)
+    assert client.get("/crashed").status_code == 500
+    assert len(wire.bodies) == 1
+    assert client.get("/logged").text == "onetwo"
+    assert len(wire.bodies) == 2
+    started = time.monotonic()
+    client.get("/fine")
+    assert time.monotonic() - started < 0.15
+
+
+def test_a_hanging_endpoint_delays_one_response_and_a_flush_only_to_their_limits(
     wire: Wire, client: TestClient
 ) -> None:
     release = threading.Event()
@@ -552,7 +585,7 @@ def test_a_hanging_endpoint_delays_neither_a_request_nor_a_flush_past_its_limit(
         started = time.monotonic()
         for _ in range(3):
             assert client.post("/orders/1").status_code == 500
-        assert time.monotonic() - started < 2
+        assert 1.9 < time.monotonic() - started < 3.5
         started = time.monotonic()
         sentry.flush(300)
         assert 0.2 < time.monotonic() - started < 2

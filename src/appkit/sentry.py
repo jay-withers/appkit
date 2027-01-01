@@ -80,6 +80,10 @@ _NOT_ERRORS = {"CancelledError", "ClientDisconnect", "KeyboardInterrupt", "Syste
 _REPORTED = "_appkit_reported"
 _REPORTED_SECONDS = 60
 
+# How long a response waits for its errors to go, and how long none do after one waited in vain.
+_WAIT_SECONDS = 2.0
+_NO_WAIT_SECONDS = 60
+
 logger = logging.getLogger(__name__)
 
 _reporter: _Reporter | None = None
@@ -169,6 +173,14 @@ def crashed(exc: Exception, route: str) -> None:
         _reporter.uncaught(exc, "asgi", route)
 
 
+async def sent() -> None:
+    """For appkit.headers: wait a moment for errors not sent yet, if there are any."""
+    if _reporter and _reporter.should_wait():
+        import anyio.to_thread
+
+        await anyio.to_thread.run_sync(_reporter.wait, abandon_on_cancel=True)
+
+
 def _hook_uncaught(reporter: _Reporter) -> None:
     """Report what ends the process or a thread, after it is printed as before."""
     print_uncaught, print_in_thread = sys.excepthook, threading.excepthook
@@ -198,6 +210,19 @@ class _Reporter:
         self._lock = threading.RLock()
         self._started = -math.inf
         self._sent: Counter[tuple[object, ...]] = Counter()
+        self._unsent = False
+        self._no_wait_until = -math.inf
+
+    def should_wait(self) -> bool:
+        return self._unsent and time.monotonic() >= self._no_wait_until
+
+    def wait(self) -> None:
+        self._unsent = False
+        started = time.monotonic()
+        with suppress(Exception):
+            self.client.flush(_WAIT_SECONDS)
+        if time.monotonic() - started >= _WAIT_SECONDS:
+            self._no_wait_until = time.monotonic() + _NO_WAIT_SECONDS
 
     def logged(self, record: logging.LogRecord) -> None:
         exc = record.exc_info[1] if record.exc_info else None
@@ -238,6 +263,7 @@ class _Reporter:
             if not self._within_cap(kind, cause):
                 return
             sent = self.client.capture_event(fields | {"tags": self._tags})
+            self._unsent = self._unsent or bool(sent)
             if sent and exc is not None:
                 # A class can refuse new attributes.
                 with suppress(Exception):
