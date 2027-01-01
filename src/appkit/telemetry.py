@@ -15,6 +15,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+from ._loggers import reaches
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from opentelemetry.sdk.logs import LoggerProvider
@@ -96,20 +98,11 @@ def configure(
     handler = _Handler(logs)
     # All looked up first, which is what links each to its parents.
     for named in [logging.getLogger(name) for name in names]:
-        if not _reaches(named, names):
+        if not reaches(named, names):
             named.addHandler(handler)
 
     _providers = (traces, logs)
     return True
-
-
-def _reaches(child: logging.Logger, names: set[str]) -> bool:
-    """Whether `child`'s lines already go up to one of the named loggers."""
-    while child.propagate and child.parent:
-        child = child.parent
-        if child.name in names:
-            return True
-    return False
 
 
 def instrument(app: FastAPI) -> None:

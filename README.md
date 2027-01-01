@@ -22,6 +22,7 @@ and each app picks it up with a version bump.
 | `appkit.integrity` | Does a stored document survive this code's rewrite (`roundtrip`), and pass the app's own consistency `check`? `require` raises `IntegrityError`, naming JSON paths but never values | none |
 | `appkit.selfcheck` | The post-deploy check loop, plus secret, backup and integrity checks | none |
 | `appkit.telemetry` | Traces and logs sent to an OTLP/HTTP endpoint, with nothing personal in them (see [Telemetry](#telemetry)): `configure(service=, version=, cloud=, endpoint=, headers=, loggers=)`, `instrument(app)` and `flush()` | `otel` |
+| `appkit.sentry` | Errors, and only errors, sent to Sentry with no message text or request data (see [Sentry](#sentry)): `configure(service=, version=, cloud=, environment=, dsn=, loggers=, job=)` and `flush()` | `sentry` |
 | `appkit.testing` | Browser tests: `live_server` runs the app on a free port, `log_in` signs in through `/login`, `watch_console` collects console errors (a CSP block is one), and `require_browser` skips without Chromium locally but fails under CI. In the app's dev extra, not its runtime | `e2e` |
 
 Each app keeps what is really its own: its `Settings` class, its list of
@@ -50,7 +51,7 @@ skips a PEP 508 direct reference.
 Extras: `web` (FastAPI) for `csrf`, `googlesignin`, `headers`,
 `microsoftsignin` and `passcode`, `azure` for `keyvault`,
 `gcp` for `secretmanager`, `backup` for running a backup or a restore, `mcp` for `mcp`,
-`otel` for `telemetry`. The core has no dependencies, so a batch job that only resolves secrets takes
+`otel` for `telemetry`, `sentry` for `sentry`. The core has no dependencies, so a batch job that only resolves secrets takes
 `appkit[azure]` (or `appkit[gcp]`) and no web framework.
 
 The repo is public, so this needs no token. uv fetches a git source with the
@@ -309,6 +310,68 @@ telemetry.instrument(app)  # before the app starts
 - Trace headers are neither read from callers nor sent to other hosts, so a
   trace covers one app. This is set for the whole process.
 
+## Sentry
+
+`appkit.sentry` sends an app's errors to [Sentry](https://sentry.io), and nothing
+else: no traces, sessions, profiles, logs, metrics or client reports.
+
+```python
+from appkit import sentry
+
+sentry.configure(
+    service="my-app",
+    version=os.environ.get("IMAGE_TAG", "unknown"),
+    cloud="gcp",
+    environment="production",
+    dsn=optional_secret("SENTRY-DSN") or "",  # an EU project's has .de. in its host
+    loggers=["my_app"],  # appkit's own are always added
+    job="nightly-sync",  # only in a background job
+)
+```
+
+An event is made by:
+
+- a line logged at ERROR or above by the named loggers, their children or appkit's.
+  `appkit.headers` logs every crashed request, so install it.
+- an exception that ends the process or a thread.
+- a crash after a response has started, such as a background task's or a streamed
+  body's, which `appkit.headers` reports without logging it again.
+
+One exception makes one event, however often it is logged or raised again with
+`raise ... from` within a minute. Refused requests (4xx), probes, cancelled requests and callers
+that hang up make none.
+
+What leaves, all of it on the allowlist in `_ALLOWED`:
+
+- the service, version (the release, `my-app@v1.2.3`), environment, cloud and job
+- the time, level, logger name and, for a request, its method and route template
+  (`POST /orders/{order}`)
+- a logged line's template without its arguments (`write failed: %s`)
+- the type of an exception, its causes and any group's members, and for each stack
+  frame the module, function, file and line
+- an event ID, and the SDK's name and version
+
+Exception messages, arguments, `extra` fields, local variables, source lines and
+everything about the request and the machine stay behind.
+
+- **Log a template, never an f-string.** `logger.error("write failed: %s", value)`
+  keeps `value` here. `logger.error(f"write failed: {value}")` sends it, and makes a
+  new issue for each value.
+- Use `logger.exception(...)` in an `except` block: without the exception, the event
+  has no type or stack. A bare `"%s"` template says nothing and groups unrelated
+  errors together.
+- Don't name `uvicorn.error`: it logs a failed startup's traceback, message
+  included, as text.
+- Each process sends at most 20 events an hour, and 5 of one kind (the same logger,
+  template, route and exception type), as the free plan has 5,000 a month. The rest
+  are only in the app's own logs.
+- With an empty `dsn`, `configure` returns False and nothing is set up, so
+  development and tests need no settings. It never raises: a bad DSN or a missing SDK
+  is a warning. A DSN Sentry refuses is silent, so check with a test error.
+- Sending is on a thread of its own, so a slow or dead Sentry delays nothing. What is
+  buffered is sent as the process exits, for up to 5 seconds. A server stopped by a
+  signal may skip that, so call `sentry.flush()` at the end of the app's lifespan.
+
 ## Developing
 
 Once per machine, set up the tools with
@@ -336,5 +399,5 @@ A change here reaches every app on its next bump, so:
 - **Every fix gets a regression test here.** The apps' own tests keep
   covering how they use appkit.
 - **Nothing logs a secret's value**, and nothing imports the Azure or Google
-  Cloud SDKs, OpenTelemetry, boto3 or pyrage at module level: an app's pure code and tests
-  must not need them.
+  Cloud SDKs, OpenTelemetry, the Sentry SDK, boto3 or pyrage at module level: an app's pure
+  code and tests must not need them.
