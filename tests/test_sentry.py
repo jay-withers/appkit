@@ -286,6 +286,46 @@ def test_a_looping_error_is_capped_and_leaves_room_for_others(
     assert len(wire.events()) == 21
 
 
+def test_one_failure_wrapped_like_another_does_not_use_up_its_share(wire: Wire) -> None:
+    """The MCP SDK logs every crashed tool with one line and one exception type."""
+
+    def wrapped(cause: Exception) -> RuntimeError:
+        tool = RuntimeError()
+        tool.__cause__ = crash(cause)
+        return tool
+
+    configure()
+    log = logging.getLogger("shop")
+    for _ in range(10):
+        log.error("tool crashed", exc_info=wrapped(KeyError()))
+    log.error("tool crashed", exc_info=wrapped(ValueError()))
+    causes = [event["exception"]["values"][0]["type"] for event in wire.events()]
+    assert causes == ["KeyError"] * 5 + ["ValueError"]
+
+
+def test_the_same_type_raised_elsewhere_has_its_own_share(wire: Wire) -> None:
+    def elsewhere() -> ValueError:
+        try:
+            raise ValueError
+        except ValueError as exc:
+            return exc
+
+    configure()
+    log = logging.getLogger("shop")
+    for _ in range(10):
+        log.error("failed", exc_info=crash(ValueError()))
+    log.error("failed", exc_info=elsewhere())
+    assert len(wire.events()) == 6
+
+
+def test_an_exception_that_is_its_own_cause_is_still_sent(wire: Wire) -> None:
+    first, second = crash(ValueError()), crash(KeyError())
+    first.__cause__, second.__cause__ = second, first
+    configure()
+    logging.getLogger("shop").error("failed", exc_info=first)
+    assert len(wire.events()) == 1
+
+
 @pytest.mark.parametrize("dsn", ["", " \n"])
 def test_without_a_dsn_nothing_is_set_up(wire: Wire, dsn: str) -> None:
     hooks = sys.excepthook, threading.excepthook

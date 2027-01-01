@@ -198,7 +198,7 @@ class _Reporter:
         # Reentrant, as a finaliser or signal handler can log an error while this is held.
         self._lock = threading.RLock()
         self._started = -math.inf
-        self._sent: Counter[tuple[str, ...]] = Counter()
+        self._sent: Counter[tuple[object, ...]] = Counter()
 
     def logged(self, record: logging.LogRecord) -> None:
         exc = record.exc_info[1] if record.exc_info else None
@@ -222,7 +222,7 @@ class _Reporter:
     def _report(
         self,
         fields: dict[str, Any],
-        kind: tuple[str, ...],
+        kind: tuple[object, ...],
         exc: BaseException | None,
         mechanism: str,
     ) -> None:
@@ -231,7 +231,7 @@ class _Reporter:
                 name = type(exc).__qualname__
                 if name in _NOT_ERRORS or _already_reported(exc):
                     return
-                kind = (*kind, name)
+                kind = (*kind, name, *_origin(exc))
             if not self._within_cap(kind):
                 return
             if exc is not None:
@@ -245,7 +245,7 @@ class _Reporter:
         except Exception as failure:
             logger.warning("an error was not sent to Sentry: %s", type(failure).__name__)
 
-    def _within_cap(self, kind: tuple[str, ...]) -> bool:
+    def _within_cap(self, kind: tuple[object, ...]) -> bool:
         with self._lock:
             now = time.monotonic()
             if now - self._started >= _WINDOW_SECONDS:
@@ -267,6 +267,18 @@ def _already_reported(exc: BaseException) -> bool:
             return True
         link = link.__cause__
     return False
+
+
+def _origin(exc: BaseException) -> tuple[object, ...]:
+    """The type of what `exc` was first raised from, and where that happened."""
+    seen: set[int] = set()
+    while id(exc) not in seen:
+        seen.add(id(exc))
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__) or exc
+    place: tuple[object, ...] = ()
+    for frame, line in traceback.walk_tb(exc.__traceback__):
+        place = (frame.f_code.co_filename, line)
+    return (type(exc).__qualname__, *place)
 
 
 class _Handler(logging.Handler):
