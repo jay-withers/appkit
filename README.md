@@ -362,9 +362,9 @@ everything about the request and the machine stay behind.
   errors together.
 - Don't name `uvicorn.error`: it logs a failed startup's traceback, message
   included, as text.
-- Each process sends at most 20 events an hour, and 5 of one kind (the same logger,
-  template, route and exception type), as the free plan has 5,000 a month. The rest
-  are only in the app's own logs.
+- Each process sends at most 20 events an hour, and 10 from one log line
+  (the same logger, template, route and exception type) and 5 of those with the same
+  cause, as the free plan has 5,000 a month. The rest are only in the app's own logs.
 - With an empty `dsn`, `configure` returns False and nothing is set up, so
   development and tests need no settings. It never raises: a bad DSN or a missing SDK
   is a warning. A DSN Sentry refuses is silent, so check with a test error.

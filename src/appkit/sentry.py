@@ -72,6 +72,7 @@ _ALLOWED: dict[str, Any] = {
 # The free plan's 5,000 a month is shared by every app, and one loop could use it in a night.
 _WINDOW_SECONDS = 3600
 _PER_WINDOW = 20
+_PER_LINE = 10
 _PER_KIND = 5
 
 # Being told to stop, or a caller hanging up. Names, as Starlette may not be installed.
@@ -198,7 +199,7 @@ class _Reporter:
         # Reentrant, as a finaliser or signal handler can log an error while this is held.
         self._lock = threading.RLock()
         self._started = -math.inf
-        self._sent: Counter[tuple[str, ...]] = Counter()
+        self._sent: Counter[tuple[object, ...]] = Counter()
 
     def logged(self, record: logging.LogRecord) -> None:
         exc = record.exc_info[1] if record.exc_info else None
@@ -227,16 +228,17 @@ class _Reporter:
         mechanism: str,
     ) -> None:
         try:
+            cause: tuple[object, ...] = ()
             if exc is not None:
                 name = type(exc).__qualname__
                 if name in _NOT_ERRORS or _already_reported(exc):
                     return
-                kind = (*kind, name)
-            if not self._within_cap(kind):
-                return
-            if exc is not None:
                 root = {"type": mechanism, "handled": mechanism == "logging"}
-                fields["exception"] = {"values": _exceptions(exc, root, self._own)}
+                values = _exceptions(exc, root, self._own)
+                fields["exception"] = {"values": values}
+                kind, cause = (*kind, name), _cause(values)
+            if not self._within_cap(kind, cause):
+                return
             sent = self.client.capture_event(fields | {"tags": self._tags})
             if sent and exc is not None:
                 # A class can refuse new attributes.
@@ -245,15 +247,16 @@ class _Reporter:
         except Exception as failure:
             logger.warning("an error was not sent to Sentry: %s", type(failure).__name__)
 
-    def _within_cap(self, kind: tuple[str, ...]) -> bool:
+    def _within_cap(self, kind: tuple[str, ...], cause: tuple[object, ...]) -> bool:
         with self._lock:
             now = time.monotonic()
             if now - self._started >= _WINDOW_SECONDS:
                 self._started = now
                 self._sent.clear()
-            if self._sent.total() >= _PER_WINDOW or self._sent[kind] >= _PER_KIND:
+            limits = {(): _PER_WINDOW, kind: _PER_LINE, (kind, cause): _PER_KIND}
+            if any(self._sent[key] >= limit for key, limit in limits.items()):
                 return False
-            self._sent[kind] += 1
+            self._sent.update(limits.keys())
             return True
 
 
@@ -267,6 +270,24 @@ def _already_reported(exc: BaseException) -> bool:
             return True
         link = link.__cause__
     return False
+
+
+def _cause(values: list[dict[str, Any]]) -> tuple[object, ...]:
+    """What tells one failure from another logged by the same line.
+
+    The innermost frame is often a library's, shared by every caller, so the app's count too.
+    """
+    return tuple(
+        (
+            value["type"],
+            frozenset(
+                (frame["module"], frame["function"], frame["lineno"])
+                for frame in value["stacktrace"]["frames"]
+                if frame["in_app"] or frame is value["stacktrace"]["frames"][-1]
+            ),
+        )
+        for value in values
+    )
 
 
 class _Handler(logging.Handler):

@@ -100,6 +100,10 @@ def crash[E: BaseException](exc: E) -> E:
         return exc
 
 
+def crash_in_library() -> None:
+    raise RuntimeError
+
+
 @pytest.fixture
 def client() -> TestClient:
     app = FastAPI()
@@ -284,6 +288,106 @@ def test_a_looping_error_is_capped_and_leaves_room_for_others(
     now[0] += 3600
     log.error("write failed: %s", 1)
     assert len(wire.events()) == 21
+
+
+def test_one_failure_wrapped_like_another_does_not_use_up_its_share(wire: Wire) -> None:
+    """The MCP SDK logs every crashed tool with one line and one exception type."""
+
+    def wrapped(cause: Exception) -> RuntimeError:
+        tool = RuntimeError()
+        tool.__cause__ = crash(cause)
+        return tool
+
+    configure()
+    log = logging.getLogger("shop")
+    for _ in range(10):
+        log.error("tool crashed", exc_info=wrapped(KeyError()))
+    log.error("tool crashed", exc_info=wrapped(ValueError()))
+    causes = [event["exception"]["values"][0]["type"] for event in wire.events()]
+    assert causes == ["KeyError"] * 5 + ["ValueError"]
+
+
+def test_the_same_type_raised_elsewhere_has_its_own_share(wire: Wire) -> None:
+    def elsewhere() -> ValueError:
+        try:
+            raise ValueError
+        except ValueError as exc:
+            return exc
+
+    configure()
+    log = logging.getLogger("shop")
+    for _ in range(10):
+        log.error("failed", exc_info=crash(ValueError()))
+    log.error("failed", exc_info=elsewhere())
+    assert len(wire.events()) == 6
+
+
+def test_groups_with_different_members_have_their_own_shares(wire: Wire) -> None:
+    configure()
+    log = logging.getLogger("shop")
+    for member in [KeyError()] * 10 + [ValueError()]:
+        log.error("failed", exc_info=crash(ExceptionGroup("", [crash(member)])))
+    assert len(wire.events()) == 6
+
+
+def test_failures_while_handling_the_same_error_have_their_own_shares(wire: Wire) -> None:
+    def second() -> None:
+        raise RuntimeError
+
+    def handling(fail: Callable[[], object]) -> Exception:
+        try:
+            try:
+                raise KeyError
+            except KeyError:
+                fail()
+        except RuntimeError as exc:
+            return exc
+        raise AssertionError
+
+    configure()
+    log = logging.getLogger("shop")
+    for fail in [lambda: crash_in_library()] * 10 + [second]:
+        log.error("failed", exc_info=handling(fail))
+    assert len(wire.events()) == 6
+
+
+def test_two_callers_of_one_library_function_have_their_own_shares(wire: Wire) -> None:
+    app: dict[str, Any] = {"__name__": "shop.tools", "library": crash_in_library}
+    exec("def one():\n    library()\ndef two():\n    library()\n", app)  # noqa: S102
+
+    def failed(tool: str) -> Exception:
+        try:
+            app[tool]()
+        except RuntimeError as exc:
+            return exc
+        raise AssertionError
+
+    configure()
+    log = logging.getLogger("shop")
+    for tool in ["one"] * 10 + ["two"]:
+        log.error("failed", exc_info=failed(tool))
+    assert len(wire.events()) == 6
+
+
+def test_one_line_with_many_causes_leaves_room_for_others(wire: Wire) -> None:
+    configure()
+    log = logging.getLogger("shop")
+    for name in "abcdef":
+        for _ in range(5):
+            wrapper = RuntimeError()
+            wrapper.__cause__ = type(name, (Exception,), {})()
+            log.error("job failed", exc_info=wrapper)
+    assert len(wire.events()) == 10
+    log.error("something else")
+    assert len(wire.events()) == 11
+
+
+def test_an_exception_that_is_its_own_cause_is_still_sent(wire: Wire) -> None:
+    first, second = crash(ValueError()), crash(KeyError())
+    first.__cause__, second.__cause__ = second, first
+    configure()
+    logging.getLogger("shop").error("failed", exc_info=first)
+    assert len(wire.events()) == 1
 
 
 @pytest.mark.parametrize("dsn", ["", " \n"])
