@@ -129,7 +129,9 @@ def configure(
         if not reaches(named, names):
             named.addHandler(handler)
     _hook_uncaught(reporter)
-    atexit.register(flush)
+    # A server flushes at the end of its lifespan, and a second wait could outlast its host's.
+    if job:
+        atexit.register(flush)
     _reporter = reporter
     return True
 
