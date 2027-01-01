@@ -48,7 +48,6 @@ def content_security_policy(nonce: str, form_action: tuple[str, ...] = ()) -> st
 def install(app: FastAPI) -> None:
     """Add the headers to every response, including errors and static files."""
     form_action = tuple(os.environ.get("CSP_FORM_ACTION", "").split())
-    app.add_middleware(_LateCrashes)
 
     @app.middleware("http")
     async def _security_headers(
@@ -75,48 +74,31 @@ def install(app: FastAPI) -> None:
     app.add_middleware(_SendErrors)
 
 
-class _LateCrashes:
-    """Reports what breaks after the response started, which the handler above never sees.
+class _SendErrors:
+    """Sends a request's errors before its response ends, as Cloud Run then takes the CPU away.
 
-    Inside that handler, as it ends the response before it lets the exception out.
+    Also reports what breaks after the response started, which the handler above never sees.
     """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        started = False
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        unsent = sentry.watch()
 
-        async def note_start(message: Message) -> None:
-            nonlocal started
-            started = started or message["type"] == "http.response.start"
-            await send(message)
-
-        try:
-            await self.app(scope, receive, note_start)
-        except Exception as exc:
-            if started:
-                sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
-            raise
-
-
-class _SendErrors:
-    """Sends a request's errors before its response ends, as Cloud Run then takes the CPU away."""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         async def send_errors_first(message: Message) -> None:
             # Before each message, as the client may have the whole response before the last.
-            await sentry.sent()
+            if unsent:
+                await sentry.sent(unsent)
             await send(message)
 
         try:
             await self.app(scope, receive, send_errors_first)
         except Exception as exc:
-            if scope["type"] == "http":
-                sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
+            sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
             raise
 
 

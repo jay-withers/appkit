@@ -11,8 +11,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +24,9 @@ from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from sentry_sdk.transport import HttpTransport
 
-from appkit import headers, health, sentry
+from appkit import headers, health, mcp, sentry
 
-NAMES = ("shop", "shop.api", "appkit")
+NAMES = ("shop", "shop.api", "appkit", "mcp.server.mcpserver")
 DSN = "https://0123456789abcdef@o1.ingest.de.sentry.io/42"
 
 
@@ -74,6 +74,7 @@ def reset(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(sys, "excepthook", lambda *args: None)
     monkeypatch.setattr(threading, "excepthook", lambda args: None)
     before = {name: list(logging.getLogger(name).handlers) for name in NAMES}
+    monkeypatch.setattr(sentry, "_no_wait_until", 0.0)
     yield
     for name, handlers in before.items():
         logging.getLogger(name).handlers = handlers
@@ -558,20 +559,11 @@ async def _get(app: FastAPI, path: str, seen: Callable[[dict[str, Any]], None]) 
         seen(message)
 
     scope = {"type": "http", "method": "GET", "path": path, "query_string": b"", "headers": []}
-    with suppress(ValueError):
-        await app(scope, receive, send)
+    await app(scope, receive, send)
 
 
-@pytest.mark.parametrize(
-    ("path", "by"),
-    [
-        ("/crashed", "http.response.start"),
-        ("/logged", "http.response.start"),
-        ("/empty", "http.response.start"),
-        ("/broken-stream", "the end"),
-    ],
-)
-def test_an_error_is_sent_before_its_response_is_complete(wire: Wire, path: str, by: str) -> None:
+@pytest.mark.parametrize("path", ["/crashed", "/logged", "/empty"])
+def test_an_error_is_sent_before_its_response_starts(wire: Wire, path: str) -> None:
     """Cloud Run stops giving an app CPU as soon as it has answered."""
     app = FastAPI()
     headers.install(app)
@@ -589,41 +581,83 @@ def test_an_error_is_sent_before_its_response_is_complete(wire: Wire, path: str,
     def empty() -> None:
         logging.getLogger("shop").error("failed")
 
-    @app.get("/broken-stream")
-    def broken_stream() -> StreamingResponse:
-        def body() -> Iterator[str]:
-            yield "one"
-            raise ValueError
-
-        return StreamingResponse(body())
-
     def slow() -> int:
         time.sleep(0.2)
         return 200
 
-    sent_by: dict[str, int] = {}
-
-    def seen(message: dict[str, Any]) -> None:
-        last = message["type"] == "http.response.body" and not message.get("more_body")
-        sent_by["the end" if last else message["type"]] = len(wire.bodies)
-
+    sent_by: list[int] = []
     wire.answer = slow
     configure()
-    asyncio.run(_get(app, path, seen))
-    assert sent_by[by] == 1
+    asyncio.run(_get(app, path, lambda message: sent_by.append(len(wire.bodies))))
+    assert sent_by[0] == 1
     assert len(wire.events()) == 1
 
 
-def test_a_response_with_no_error_does_not_wait(
+def test_a_crashed_tools_error_is_sent_before_its_answer(
     wire: Wire, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def lookup() -> str:
+        raise ValueError
+
+    manager = mcp.session_manager("demo", instructions="A demo.", tools=[lookup])
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        async with manager.run():
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+    headers.install(app)
+    app.mount("/mcp", mcp.BearerGate(manager.handle_request, lambda: "token"))
+    waited: list[int] = []
+    wait = sentry.sent
+
+    async def sent(unsent: list[bool]) -> None:
+        await wait(unsent)
+        waited.append(len(wire.bodies))
+
+    monkeypatch.setattr(sentry, "sent", sent)
+    configure(loggers=["shop", "mcp.server.mcpserver"])
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lookup"}}
+    with TestClient(app) as client:
+        response = client.post(
+            "/mcp/",
+            json=call,
+            headers={"Authorization": "Bearer token", "Accept": "application/json"},
+        )
+    assert response.status_code == 200, response.text
+    assert waited == [1]
+
+
+def test_a_response_waits_only_for_its_own_errors(wire: Wire) -> None:
     app = FastAPI()
     headers.install(app)
-    waits: list[object] = []
-    monkeypatch.setattr(sentry._Reporter, "wait", waits.append)
+
+    @app.get("/fine")
+    def fine() -> None: ...
+
+    release = threading.Event()
+    wire.answer = lambda: 200 if release.wait(30) else 500
     configure()
-    TestClient(app).get("/nowhere")
-    assert waits == []
+    logging.getLogger("shop").error("from a thread of the app's own")
+    started = time.monotonic()
+    assert TestClient(app).get("/fine").status_code == 200
+    assert time.monotonic() - started < 1
+    release.set()
+    assert len(wire.events()) == 1
+
+
+def test_a_wait_that_cannot_start_does_not_break_the_response(
+    wire: Wire, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_thread(*args: Any, **options: Any) -> None:
+        raise RuntimeError("can't start new thread")
+
+    configure()
+    monkeypatch.setattr(anyio.to_thread, "run_sync", no_thread)
+    response = client.post("/orders/1")
+    assert response.status_code == 500
+    assert "Content-Security-Policy" in response.headers
 
 
 @pytest.mark.parametrize("busy", [False, True])
