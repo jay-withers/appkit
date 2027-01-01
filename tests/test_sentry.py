@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import gzip
 import json
 import logging
@@ -558,6 +559,16 @@ def test_a_jobs_error_is_sent_with_its_name_before_the_process_exits(
     [_, _, event] = (tmp_path / "wire").read_text().splitlines()
     assert json.loads(event)["level"] == level
     assert json.loads(event)["tags"] == {"service": "shop", "cloud": "gcp", "job": "nightly-sync"}
+
+
+@pytest.mark.parametrize("job", ["", "nightly-sync"])
+def test_only_a_job_waits_for_sentry_as_it_exits(
+    wire: Wire, monkeypatch: pytest.MonkeyPatch, job: str
+) -> None:
+    at_exit: list[Any] = []
+    monkeypatch.setattr(atexit, "register", lambda call, *args, **kwargs: at_exit.append(call))
+    configure(job=job)
+    assert (sentry.flush in at_exit) is bool(job)
 
 
 @pytest.mark.parametrize("stdout", [True, False])

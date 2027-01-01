@@ -369,8 +369,8 @@ everything about the request and the machine stay behind.
   development and tests need no settings. It never raises: a bad DSN or a missing SDK
   is a warning. A DSN Sentry refuses is silent, so check with a test error.
 - Sending is on a thread of its own, so a slow or dead Sentry delays nothing. What is
-  buffered is sent as the process exits, for up to 5 seconds. A server stopped by a
-  signal may skip that, so call `sentry.flush()` at the end of the app's lifespan.
+  buffered is sent as a process with a `job` exits, for up to 5 seconds. Anything else,
+  such as a server at the end of its lifespan, calls `sentry.flush()` itself.
 
 ## Developing
 
