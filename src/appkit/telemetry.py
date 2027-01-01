@@ -144,7 +144,12 @@ def instrument(app: FastAPI) -> None:
 
 def _offer_recorder(span: Span, scope: Scope) -> None:
     # For appkit.headers, which turns an exception into a response before the span sees it.
-    scope["appkit.record_exception"] = span.record_exception
+    def record(exc: Exception) -> None:
+        # The SDK reads the exception's text, which can itself raise.
+        with suppress(Exception):
+            span.record_exception(exc)
+
+    scope["appkit.record_exception"] = record
 
 
 def flush(timeout_millis: int = 5_000) -> None:

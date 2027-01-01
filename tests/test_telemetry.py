@@ -629,6 +629,25 @@ def test_a_crash_behind_the_security_headers_sends_its_type_and_template(
     assert "alice-17" not in receiver.raw()
 
 
+def test_an_exception_that_cannot_be_printed_still_gets_the_security_headers(
+    receiver: Receiver, make_client: Callable[[FastAPI], TestClient]
+) -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no text")
+
+    def broken() -> None:
+        raise Unprintable
+
+    app = FastAPI()
+    app.add_api_route("/broken", broken)
+    headers.install(app)
+    configure(receiver.url)
+    response = make_client(app).get("/broken")
+    assert response.status_code == 500
+    assert "Content-Security-Policy" in response.headers
+
+
 def test_a_route_without_a_path_does_not_export_the_one_asked_for(
     receiver: Receiver, make_client: Callable[[FastAPI], TestClient]
 ) -> None:
