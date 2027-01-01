@@ -178,7 +178,10 @@ async def sent() -> None:
     if _reporter and _reporter.should_wait():
         import anyio.to_thread
 
-        await anyio.to_thread.run_sync(_reporter.wait, abandon_on_cancel=True)
+        # A limiter of its own, as the app's worker threads can all be busy.
+        alone = anyio.CapacityLimiter(1)
+        with anyio.move_on_after(_WAIT_SECONDS):
+            await anyio.to_thread.run_sync(_reporter.wait, abandon_on_cancel=True, limiter=alone)
 
 
 def _hook_uncaught(reporter: _Reporter) -> None:
@@ -210,19 +213,23 @@ class _Reporter:
         self._lock = threading.RLock()
         self._started = -math.inf
         self._sent: Counter[tuple[object, ...]] = Counter()
-        self._unsent = False
+        self._waiting = threading.Lock()
+        self._made = self._gone = 0
         self._no_wait_until = -math.inf
 
     def should_wait(self) -> bool:
-        return self._unsent and time.monotonic() >= self._no_wait_until
+        return self._made > self._gone and time.monotonic() >= self._no_wait_until
 
     def wait(self) -> None:
-        self._unsent = False
-        started = time.monotonic()
-        with suppress(Exception):
-            self.client.flush(_WAIT_SECONDS)
-        if time.monotonic() - started >= _WAIT_SECONDS:
-            self._no_wait_until = time.monotonic() + _NO_WAIT_SECONDS
+        with self._waiting:
+            if not self.should_wait():
+                return
+            made, started = self._made, time.monotonic()
+            with suppress(Exception):
+                self.client.flush(_WAIT_SECONDS)
+            self._gone = made
+            if time.monotonic() - started >= _WAIT_SECONDS:
+                self._no_wait_until = time.monotonic() + _NO_WAIT_SECONDS
 
     def logged(self, record: logging.LogRecord) -> None:
         exc = record.exc_info[1] if record.exc_info else None
@@ -263,7 +270,9 @@ class _Reporter:
             if not self._within_cap(kind, cause):
                 return
             sent = self.client.capture_event(fields | {"tags": self._tags})
-            self._unsent = self._unsent or bool(sent)
+            if sent:
+                with self._lock:
+                    self._made += 1
             if sent and exc is not None:
                 # A class can refuse new attributes.
                 with suppress(Exception):
