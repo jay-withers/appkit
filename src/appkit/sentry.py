@@ -1,0 +1,343 @@
+"""Errors, and only errors, sent to Sentry.
+
+What leaves is an allowlist, as an exception's message or a log line's arguments can hold anything.
+"""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import math
+import sys
+import threading
+import time
+import traceback
+from collections import Counter
+from collections.abc import Iterable
+from contextlib import suppress
+from pathlib import PurePath
+from types import FrameType, TracebackType
+from typing import TYPE_CHECKING, Any
+
+from .telemetry import _reaches
+
+if TYPE_CHECKING:
+    from sentry_sdk.types import Event, Hint
+
+_MAX_EXCEPTIONS = 10
+_MAX_FRAMES = 50
+
+# The fields an event may have, each with the ones inside it. None is a plain value.
+_ALLOWED: dict[str, Any] = {
+    "event_id": None,
+    "timestamp": None,
+    "platform": None,
+    "level": None,
+    "logger": None,
+    "logentry": {"message": None},
+    "transaction": None,
+    "release": None,
+    "environment": None,
+    "tags": {"service": None, "cloud": None, "job": None},
+    "sdk": {"name": None, "version": None},
+    "exception": {
+        "values": [
+            {
+                "type": None,
+                "module": None,
+                "mechanism": {
+                    "type": None,
+                    "handled": None,
+                    "source": None,
+                    "exception_id": None,
+                    "parent_id": None,
+                    "is_exception_group": None,
+                },
+                "stacktrace": {
+                    "frames": [
+                        {
+                            "module": None,
+                            "function": None,
+                            "filename": None,
+                            "lineno": None,
+                            "in_app": None,
+                        }
+                    ]
+                },
+            }
+        ]
+    },
+}
+
+# The free plan's 5,000 a month is shared by every app, and one loop could use it in a night.
+_WINDOW_SECONDS = 3600
+_PER_WINDOW = 20
+_PER_KIND = 5
+
+# Being told to stop, or a caller hanging up. Names, as Starlette may not be installed.
+_NOT_ERRORS = {"CancelledError", "ClientDisconnect", "KeyboardInterrupt", "SystemExit"}
+
+_REPORTED = "_appkit_reported"
+
+logger = logging.getLogger(__name__)
+
+_client: Any = None
+
+
+def configure(
+    *,
+    service: str,
+    version: str,
+    cloud: str,
+    environment: str,
+    dsn: str,
+    loggers: Iterable[str],
+    job: str = "",
+) -> bool:
+    """Start sending errors; False, with nothing set up, without a usable `dsn`. Never raises.
+
+    `loggers` are the app's own, each with its children. `job` names a background job, whose
+    errors are sent before it exits. Only the first call that sets it up counts.
+    """
+    global _client
+
+    if _client:
+        return True
+    if not dsn or not dsn.strip():
+        return False
+    try:
+        names = set(loggers)
+        client = _connect(dsn.strip(), f"{service}@{version}", environment)
+    except Exception as exc:
+        # The type alone, as the text can quote the DSN.
+        logger.warning("Sentry is off: %s", type(exc).__name__)
+        return False
+    if names & {"", "root"}:
+        logger.warning(
+            "Sentry is off: name the app's loggers, as the root logger has every library's lines"
+        )
+        return False
+
+    tags = {"service": service, "cloud": cloud} | ({"job": job} if job else {})
+    handler = _Handler(_Reporter(client, names, tags))
+    names.add("appkit")
+    # All looked up first, which is what links each to its parents.
+    for named in [logging.getLogger(name) for name in names]:
+        if not _reaches(named, names):
+            named.addHandler(handler)
+    _hook_uncaught(handler.reporter)
+    atexit.register(flush)
+    _client = client
+    return True
+
+
+def _connect(dsn: str, release: str, environment: str) -> Any:
+    import sentry_sdk
+
+    # Not sentry_sdk.init: this client is ours alone, so nothing else in the process sends by it.
+    return sentry_sdk.Client(
+        dsn=dsn,
+        release=release,
+        environment=environment,
+        before_send=_allowed,
+        default_integrations=False,
+        auto_enabling_integrations=False,
+        attach_stacktrace=False,
+        auto_session_tracking=False,
+        send_client_reports=False,
+        enable_backpressure_handling=False,
+        # Each of these is otherwise read from a SENTRY_ variable.
+        debug=False,
+        spotlight=False,
+    )
+
+
+def flush(timeout_millis: int = 5_000) -> None:
+    """Send what is buffered, within `timeout_millis`. Never raises."""
+    if _client:
+        with suppress(Exception):
+            _client.flush(timeout_millis / 1000)
+
+
+def _hook_uncaught(reporter: _Reporter) -> None:
+    """Report what ends the process or a thread, after it is printed as before."""
+    print_uncaught, print_in_thread = sys.excepthook, threading.excepthook
+
+    def uncaught(
+        kind: type[BaseException], exc: BaseException, trace: TracebackType | None
+    ) -> None:
+        print_uncaught(kind, exc, trace)
+        reporter.uncaught(exc, "excepthook")
+
+    def uncaught_in_thread(args: threading.ExceptHookArgs) -> None:
+        print_in_thread(args)
+        reporter.uncaught(args.exc_value, "threading")
+
+    sys.excepthook, threading.excepthook = uncaught, uncaught_in_thread
+
+
+class _Reporter:
+    """Builds each event, up to the cap, and hands it to the SDK's own thread."""
+
+    def __init__(self, client: Any, own: set[str], tags: dict[str, str]) -> None:
+        self._client = client
+        # `python -m` runs the app's module under this name.
+        self._own = {*own, "__main__"}
+        self._tags = tags
+        self._lock = threading.Lock()
+        self._started = -math.inf
+        self._sent: Counter[tuple[str, ...]] = Counter()
+
+    def logged(self, record: logging.LogRecord) -> None:
+        exc = record.exc_info[1] if record.exc_info else None
+        # An object logged as the message is often an exception, whose text stays here.
+        message = record.msg if isinstance(record.msg, str) else type(record.msg).__name__
+        fields: dict[str, Any] = {
+            "level": "fatal" if record.levelno >= logging.CRITICAL else "error",
+            "logger": record.name,
+            "logentry": {"message": message},
+        }
+        # Set by appkit.headers.
+        if route := getattr(record, "appkit_route", ""):
+            fields["transaction"] = route
+        self._report(fields, (record.name, message, route), exc, "logging")
+
+    def uncaught(self, exc: BaseException | None, mechanism: str) -> None:
+        if exc is not None:
+            self._report({"level": "fatal"}, (mechanism,), exc, mechanism)
+
+    def _report(
+        self,
+        fields: dict[str, Any],
+        kind: tuple[str, ...],
+        exc: BaseException | None,
+        mechanism: str,
+    ) -> None:
+        try:
+            if exc is not None:
+                name = type(exc).__qualname__
+                if name in _NOT_ERRORS or _already_reported(exc):
+                    return
+                kind = (*kind, name)
+            if not self._within_cap(kind):
+                return
+            if exc is not None:
+                root = {"type": mechanism, "handled": mechanism == "logging"}
+                fields["exception"] = {"values": _exceptions(exc, root, self._own)}
+            self._client.capture_event(fields | {"tags": self._tags})
+        except Exception as failure:
+            logger.warning("an error was not sent to Sentry: %s", type(failure).__name__)
+
+    def _within_cap(self, kind: tuple[str, ...]) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            if now - self._started >= _WINDOW_SECONDS:
+                self._started = now
+                self._sent.clear()
+            if self._sent.total() >= _PER_WINDOW or self._sent[kind] >= _PER_KIND:
+                return False
+            self._sent[kind] += 1
+            return True
+
+
+def _already_reported(exc: BaseException) -> bool:
+    """Whether `exc`, or what it was raised from, has been; from now on it counts as such."""
+    link: BaseException | None = exc
+    seen: set[int] = set()
+    reported = False
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        reported = reported or hasattr(link, _REPORTED)
+        link = link.__cause__
+    # A class can refuse new attributes.
+    with suppress(Exception):
+        setattr(exc, _REPORTED, True)
+    return reported
+
+
+class _Handler(logging.Handler):
+    def __init__(self, reporter: _Reporter) -> None:
+        super().__init__()
+        self.reporter = reporter
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Python prints a line no handler takes, and would stop because this one is here.
+        last = logging.lastResort
+        if last and record.levelno >= last.level and _unhandled(record.name):
+            last.handle(record)
+        if record.levelno >= logging.ERROR:
+            self.reporter.logged(record)
+
+
+def _unhandled(name: str) -> bool:
+    """Whether no handler but ours takes the lines of the logger called `name`."""
+    current: logging.Logger | None = logging.getLogger(name)
+    while current:
+        if any(not isinstance(handler, _Handler) for handler in current.handlers):
+            return False
+        current = current.parent if current.propagate else None
+    return True
+
+
+def _exceptions(
+    exc: BaseException, mechanism: dict[str, Any], own: set[str]
+) -> list[dict[str, Any]]:
+    """`exc`, its causes and any group's members, as types and frames without their messages."""
+    values: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    pending = [(exc, mechanism)]
+    while pending and len(values) < _MAX_EXCEPTIONS:
+        exc, mechanism = pending.pop(0)
+        if id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        mechanism["exception_id"] = number = len(values)
+        found = [("__cause__", exc.__cause__)]
+        if not exc.__suppress_context__:
+            found.append(("__context__", exc.__context__))
+        if isinstance(exc, BaseExceptionGroup):
+            mechanism["is_exception_group"] = True
+            found += [(f"exceptions[{i}]", member) for i, member in enumerate(exc.exceptions)]
+        pending += [
+            (other, {"type": "chained", "source": source, "parent_id": number})
+            for source, other in found
+            if other is not None
+        ]
+        frames = [_frame(frame, line, own) for frame, line in traceback.walk_tb(exc.__traceback__)]
+        values.append(
+            {
+                "type": type(exc).__qualname__,
+                "module": type(exc).__module__,
+                "mechanism": mechanism,
+                "stacktrace": {"frames": frames[-_MAX_FRAMES:]},
+            }
+        )
+    # Sentry wants the one that was caught last.
+    return values[::-1]
+
+
+def _frame(frame: FrameType, line: int, own: set[str]) -> dict[str, Any]:
+    module = str(frame.f_globals.get("__name__", ""))
+    path = PurePath(frame.f_code.co_filename)
+    # Only the part the module names, as what is above it can be someone's home directory.
+    depth = module.count(".") + 1 + (path.name == "__init__.py")
+    return {
+        "module": module,
+        "function": frame.f_code.co_qualname,
+        "filename": "/".join(path.parts[-depth:]),
+        "lineno": line,
+        "in_app": any(f"{module}.".startswith(f"{name}.") for name in own),
+    }
+
+
+def _allowed(event: Event, hint: Hint) -> Event:
+    return _pick(event, _ALLOWED)
+
+
+def _pick(value: Any, allowed: Any) -> Any:
+    """`value` with only its `allowed` fields."""
+    if isinstance(allowed, dict):
+        return {key: _pick(value[key], inner) for key, inner in allowed.items() if key in value}
+    if isinstance(allowed, list):
+        return [_pick(item, allowed[0]) for item in value]
+    return value if isinstance(value, str | int | float) else None

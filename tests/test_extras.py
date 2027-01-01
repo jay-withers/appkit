@@ -69,3 +69,18 @@ telemetry.flush()
 """
     result = run(probe)
     assert result.returncode == 0, result.stderr
+
+
+def test_sentry_without_a_dsn_needs_no_sdk() -> None:
+    probe = """
+import sys
+sys.modules["sentry_sdk"] = sys.modules["fastapi"] = None
+from appkit import sentry
+on = sentry.configure(
+    service="s", version="v", cloud="gcp", environment="e", dsn="", loggers=["s"]
+)
+assert not on
+sentry.flush()
+"""
+    result = run(probe)
+    assert result.returncode == 0, result.stderr

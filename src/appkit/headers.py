@@ -57,7 +57,13 @@ def install(app: FastAPI) -> None:
         except Exception as exc:
             # ServerErrorMiddleware sits outside this one, so its 500 would lack the headers.
             method = request.method if request.method in _METHODS else "another method"
-            logger.exception("unhandled error on %s %s", method, _route(request))
+            route = _route(request)
+            logger.exception(
+                "unhandled error on %s %s",
+                method,
+                route,
+                extra={"appkit_route": f"{method} {route}"},
+            )
             # Set by appkit.telemetry, which can't see an exception that stops here.
             if record := request.scope.get("appkit.record_exception"):
                 record(exc)
