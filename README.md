@@ -334,9 +334,11 @@ An event is made by:
 - a line logged at ERROR or above by the named loggers, their children or appkit's.
   `appkit.headers` logs every crashed request, so install it.
 - an exception that ends the process or a thread.
+- a crash after a response has started, such as a background task's or a streamed
+  body's, which `appkit.headers` reports without logging it again.
 
 One exception makes one event, however often it is logged or raised again with
-`raise ... from`. Refused requests (4xx), probes, cancelled requests and callers
+`raise ... from` within a minute. Refused requests (4xx), probes, cancelled requests and callers
 that hang up make none.
 
 What leaves, all of it on the allowlist in `_ALLOWED`:
@@ -359,8 +361,7 @@ everything about the request and the machine stay behind.
   has no type or stack. A bare `"%s"` template says nothing and groups unrelated
   errors together.
 - Don't name `uvicorn.error`: it logs a failed startup's traceback, message
-  included, as text. So a crash after the response has started, such as a background
-  task's, is not sent unless the task logs it.
+  included, as text.
 - Each process sends at most 20 events an hour, and 5 of one kind (the same logger,
   template, route and exception type), as the free plan has 5,000 a month. The rest
   are only in the app's own logs.

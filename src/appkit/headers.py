@@ -9,6 +9,9 @@ from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from . import sentry
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +59,7 @@ def install(app: FastAPI) -> None:
             response = await call_next(request)
         except Exception as exc:
             # ServerErrorMiddleware sits outside this one, so its 500 would lack the headers.
-            method = request.method if request.method in _METHODS else "another method"
-            route = _route(request)
+            method, route = _method(request.scope), _route(request.scope)
             logger.exception(
                 "unhandled error on %s %s",
                 method,
@@ -72,10 +74,31 @@ def install(app: FastAPI) -> None:
         response.headers["Content-Security-Policy"] = content_security_policy(nonce, form_action)
         return response
 
+    app.add_middleware(_LateCrashes)
 
-def _route(request: Request) -> str:
+
+class _LateCrashes:
+    """Reports what breaks after the response started, which the handler above never sees."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self.app(scope, receive, send)
+        except Exception as exc:
+            if scope["type"] == "http":
+                sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
+            raise
+
+
+def _method(scope: Scope) -> str:
+    return scope["method"] if scope["method"] in _METHODS else "another method"
+
+
+def _route(scope: Scope) -> str:
     """The matched route's template, as the path itself can hold personal data."""
     # An included router's route has its path without the prefix; FastAPI's context has both.
-    included = request.scope.get("fastapi", {}).get("effective_route_context")
-    route = request.scope.get("route")
+    included = scope.get("fastapi", {}).get("effective_route_context")
+    route = scope.get("route")
     return getattr(included, "path", "") or getattr(route, "path", "") or "(route unknown)"

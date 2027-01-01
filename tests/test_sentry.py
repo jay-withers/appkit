@@ -16,7 +16,8 @@ from typing import Any
 
 import pytest
 import urllib3
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from sentry_sdk.transport import HttpTransport
 
@@ -73,9 +74,9 @@ def reset(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
     for name, handlers in before.items():
         logging.getLogger(name).handlers = handlers
-    if sentry._client:
-        sentry._client.close(timeout=0)
-    sentry._client = None
+    if sentry._reporter:
+        sentry._reporter.client.close(timeout=0)
+    sentry._reporter = None
 
 
 def configure(**changed: Any) -> bool:
@@ -412,7 +413,8 @@ def test_only_error_events_are_ever_sent(
     monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", "1")
     wire.answer = lambda: 500
     configure()
-    assert sentry._client.spotlight is None  # a second place events can go
+    assert sentry._reporter
+    assert sentry._reporter.client.spotlight is None  # a second place events can go
     # What another library in the process might call.
     sentry_sdk.capture_message("library-value")
     with sentry_sdk.start_span(name="library-value"):
@@ -565,3 +567,136 @@ def test_what_the_process_prints_is_unchanged(tmp_path: Path, stdout: bool) -> N
     assert (tmp_path / "wire").exists()
     assert "failed: 1" in off.stdout + off.stderr
     assert (on.stdout, on.stderr) == (off.stdout, off.stderr)
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    return now
+
+
+def test_an_exception_the_cap_held_back_is_sent_when_it_ends_the_process(wire: Wire) -> None:
+    configure()
+    log = logging.getLogger("shop")
+    for _ in range(5):
+        log.error("sync failed", exc_info=crash(ValueError()))
+    last = crash(ValueError())
+    log.error("sync failed", exc_info=last)
+    sys.excepthook(ValueError, last, None)
+    assert [event["level"] for event in wire.events()] == ["error"] * 5 + ["fatal"]
+
+
+def test_a_kept_exception_raised_again_later_is_sent_again(wire: Wire, clock: list[float]) -> None:
+    configure()
+    log = logging.getLogger("shop")
+    kept = crash(ValueError())
+    log.error("failed", exc_info=kept)
+    clock[0] += 59
+    log.error("failed", exc_info=kept)
+    assert len(wire.events()) == 1
+    clock[0] += 61
+    wrapped = RuntimeError()
+    wrapped.__cause__ = kept
+    log.error("failed", exc_info=wrapped)
+    assert len(wire.events()) == 2
+
+
+def test_an_error_logged_while_another_is_being_counted_does_not_deadlock(
+    wire: Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure()
+    log = logging.getLogger("shop")
+    nested: list[bool] = []
+
+    def interrupted() -> float:
+        if not nested:
+            nested.append(True)
+            log.error("from a finaliser")
+        return 1000.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sentry.time, "monotonic", interrupted)
+        thread = threading.Thread(target=log.error, args=("outer",), daemon=True)
+        thread.start()
+        thread.join(5)
+        stuck = thread.is_alive()
+    assert not stuck
+    sent = {event["logentry"]["message"] for event in wire.events()}
+    assert sent == {"outer", "from a finaliser"}
+
+
+@pytest.mark.parametrize("logged", [True, False])
+def test_a_crash_after_the_response_started_is_one_event_with_its_route(
+    wire: Wire, caplog: pytest.LogCaptureFixture, logged: bool
+) -> None:
+    app = FastAPI()
+    headers.install(app)
+
+    def task() -> None:
+        try:
+            raise ValueError("stored-value")
+        except ValueError:
+            if logged:
+                logging.getLogger("shop").exception("task failed")
+            raise
+
+    @app.post("/orders/{order}")
+    def order(order: str, tasks: BackgroundTasks) -> None:
+        tasks.add_task(task)
+
+    configure()
+    with pytest.raises(ValueError):
+        TestClient(app).post("/orders/path-value")
+    [event] = wire.events()
+    assert event["exception"]["values"][0]["type"] == "ValueError"
+    assert "-value" not in wire.raw()
+    if logged:
+        assert event["logentry"] == {"message": "task failed"}
+    else:
+        assert event["transaction"] == "POST /orders/{order}"
+    assert caplog.messages == (["task failed"] if logged else [])
+
+
+def test_a_response_that_breaks_off_is_one_event(wire: Wire) -> None:
+    app = FastAPI()
+    headers.install(app)
+
+    def body() -> Iterator[bytes]:
+        yield b"start"
+        raise ValueError
+
+    @app.get("/export")
+    def export() -> StreamingResponse:
+        return StreamingResponse(body())
+
+    configure()
+    with pytest.raises(ValueError):
+        TestClient(app).get("/export")
+    assert [event["transaction"] for event in wire.events()] == ["GET /export"]
+
+
+@pytest.mark.parametrize(
+    ("name", "file", "module", "filename"),
+    [
+        ("/home/someone/shop/page.html", "/home/someone/shop/page.html", None, "page.html"),
+        ("<template>", "/home/someone/shop/page.html", None, "page.html"),
+        ("__main__", "/home/someone/shop/cli.py", "__main__", "cli.py"),
+        ("shop.api", "/home/someone/shop/api.py", "shop.api", "shop/api.py"),
+        ("shop.api", "/home/someone/shop/api/__init__.py", "shop.api", "shop/api/__init__.py"),
+    ],
+)
+def test_a_frame_names_its_file_without_the_directories_above_its_package(
+    wire: Wire, name: str, file: str, module: str | None, filename: str
+) -> None:
+    configure()
+    try:
+        exec(compile("(lambda: 1 / 0)()", file, "exec"), {"__name__": name})  # noqa: S102
+    except ZeroDivisionError:
+        logging.getLogger("shop").exception("failed")
+    [event] = wire.events()
+    frames = event["exception"]["values"][0]["stacktrace"]["frames"][1:]
+    assert [frame["function"] for frame in frames] == ["<module>", "<lambda>"]
+    assert [frame["lineno"] for frame in frames] == [1, 1]
+    assert {(frame.get("module"), frame["filename"]) for frame in frames} == {(module, filename)}
+    assert "someone" not in wire.raw()

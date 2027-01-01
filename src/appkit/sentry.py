@@ -19,7 +19,7 @@ from pathlib import PurePath
 from types import FrameType, TracebackType
 from typing import TYPE_CHECKING, Any
 
-from .telemetry import _reaches
+from ._loggers import reaches
 
 if TYPE_CHECKING:
     from sentry_sdk.types import Event, Hint
@@ -77,11 +77,13 @@ _PER_KIND = 5
 # Being told to stop, or a caller hanging up. Names, as Starlette may not be installed.
 _NOT_ERRORS = {"CancelledError", "ClientDisconnect", "KeyboardInterrupt", "SystemExit"}
 
+# When an exception was sent, kept on it. Long enough for it to travel up the stack.
 _REPORTED = "_appkit_reported"
+_REPORTED_SECONDS = 60
 
 logger = logging.getLogger(__name__)
 
-_client: Any = None
+_reporter: _Reporter | None = None
 
 
 def configure(
@@ -99,9 +101,9 @@ def configure(
     `loggers` are the app's own, each with its children. `job` names a background job, whose
     errors are sent before it exits. Only the first call that sets it up counts.
     """
-    global _client
+    global _reporter
 
-    if _client:
+    if _reporter:
         return True
     if not dsn or not dsn.strip():
         return False
@@ -119,15 +121,16 @@ def configure(
         return False
 
     tags = {"service": service, "cloud": cloud} | ({"job": job} if job else {})
-    handler = _Handler(_Reporter(client, names, tags))
+    reporter = _Reporter(client, names, tags)
+    handler = _Handler(reporter)
     names.add("appkit")
     # All looked up first, which is what links each to its parents.
     for named in [logging.getLogger(name) for name in names]:
-        if not _reaches(named, names):
+        if not reaches(named, names):
             named.addHandler(handler)
-    _hook_uncaught(handler.reporter)
+    _hook_uncaught(reporter)
     atexit.register(flush)
-    _client = client
+    _reporter = reporter
     return True
 
 
@@ -154,9 +157,15 @@ def _connect(dsn: str, release: str, environment: str) -> Any:
 
 def flush(timeout_millis: int = 5_000) -> None:
     """Send what is buffered, within `timeout_millis`. Never raises."""
-    if _client:
+    if _reporter:
         with suppress(Exception):
-            _client.flush(timeout_millis / 1000)
+            _reporter.client.flush(timeout_millis / 1000)
+
+
+def crashed(exc: Exception, route: str) -> None:
+    """For appkit.headers: report what broke a request whose response had already started."""
+    if _reporter:
+        _reporter.uncaught(exc, "asgi", route)
 
 
 def _hook_uncaught(reporter: _Reporter) -> None:
@@ -180,11 +189,12 @@ class _Reporter:
     """Builds each event, up to the cap, and hands it to the SDK's own thread."""
 
     def __init__(self, client: Any, own: set[str], tags: dict[str, str]) -> None:
-        self._client = client
+        self.client = client
         # `python -m` runs the app's module under this name.
         self._own = {*own, "__main__"}
         self._tags = tags
-        self._lock = threading.Lock()
+        # Reentrant, as a finaliser or signal handler can log an error while this is held.
+        self._lock = threading.RLock()
         self._started = -math.inf
         self._sent: Counter[tuple[str, ...]] = Counter()
 
@@ -202,9 +212,10 @@ class _Reporter:
             fields["transaction"] = route
         self._report(fields, (record.name, message, route), exc, "logging")
 
-    def uncaught(self, exc: BaseException | None, mechanism: str) -> None:
+    def uncaught(self, exc: BaseException | None, mechanism: str, route: str = "") -> None:
         if exc is not None:
-            self._report({"level": "fatal"}, (mechanism,), exc, mechanism)
+            fields = {"level": "error", "transaction": route} if route else {"level": "fatal"}
+            self._report(fields, (mechanism, route), exc, mechanism)
 
     def _report(
         self,
@@ -224,7 +235,11 @@ class _Reporter:
             if exc is not None:
                 root = {"type": mechanism, "handled": mechanism == "logging"}
                 fields["exception"] = {"values": _exceptions(exc, root, self._own)}
-            self._client.capture_event(fields | {"tags": self._tags})
+            sent = self.client.capture_event(fields | {"tags": self._tags})
+            if sent and exc is not None:
+                # A class can refuse new attributes.
+                with suppress(Exception):
+                    setattr(exc, _REPORTED, time.monotonic())
         except Exception as failure:
             logger.warning("an error was not sent to Sentry: %s", type(failure).__name__)
 
@@ -241,18 +256,15 @@ class _Reporter:
 
 
 def _already_reported(exc: BaseException) -> bool:
-    """Whether `exc`, or what it was raised from, has been; from now on it counts as such."""
+    """Whether `exc`, or what it was raised from, has just been."""
     link: BaseException | None = exc
     seen: set[int] = set()
-    reported = False
     while link is not None and id(link) not in seen:
         seen.add(id(link))
-        reported = reported or hasattr(link, _REPORTED)
+        if time.monotonic() - getattr(link, _REPORTED, -math.inf) < _REPORTED_SECONDS:
+            return True
         link = link.__cause__
-    # A class can refuse new attributes.
-    with suppress(Exception):
-        setattr(exc, _REPORTED, True)
-    return reported
+    return False
 
 
 class _Handler(logging.Handler):
@@ -318,11 +330,14 @@ def _exceptions(
 
 def _frame(frame: FrameType, line: int, own: set[str]) -> dict[str, Any]:
     module = str(frame.f_globals.get("__name__", ""))
+    # Jinja puts a template's whole path here.
+    if not all(part.isidentifier() for part in module.split(".")):
+        module = ""
     path = PurePath(frame.f_code.co_filename)
     # Only the part the module names, as what is above it can be someone's home directory.
-    depth = module.count(".") + 1 + (path.name == "__init__.py")
+    depth = module.count(".") + 1 + (module != "" and path.name == "__init__.py")
     return {
-        "module": module,
+        "module": module or None,
         "function": frame.f_code.co_qualname,
         "filename": "/".join(path.parts[-depth:]),
         "lineno": line,
