@@ -1,4 +1,4 @@
-"""Errors, and only errors, sent to Sentry.
+"""Errors sent to Sentry and, for a server that asks, how long its pages took.
 
 What leaves is an allowlist, as an exception's message or a log line's arguments can hold anything.
 """
@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from sentry_sdk.types import Event, Hint
 
+    from ._timings import Page, Timer
+
 _MAX_EXCEPTIONS = 10
 _MAX_FRAMES = 50
 
@@ -39,6 +41,7 @@ _ALLOWED: dict[str, Any] = {
     "environment": None,
     "tags": {"service": None, "cloud": None, "job": None},
     "sdk": {"name": None, "version": None},
+    "contexts": {"trace": {"trace_id": None, "span_id": None}},
     "exception": {
         "values": [
             {
@@ -77,6 +80,8 @@ _PER_KIND = 5
 # Being told to stop, or a caller hanging up. Names, as Starlette may not be installed.
 _NOT_ERRORS = {"CancelledError", "ClientDisconnect", "KeyboardInterrupt", "SystemExit"}
 
+_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
 # When an exception was sent, kept on it. Long enough for it to travel up the stack.
 _REPORTED = "_appkit_reported"
 _REPORTED_SECONDS = 60
@@ -102,11 +107,14 @@ def configure(
     dsn: str,
     loggers: Iterable[str],
     job: str = "",
+    timings: bool = False,
+    untimed: Iterable[str] = (),
 ) -> bool:
     """Start sending errors; False, with nothing set up, without a usable `dsn`. Never raises.
 
     `loggers` are the app's own, each with its children. `job` names a background job, whose
-    errors are sent before it exits. Only the first call that sets it up counts.
+    errors are sent before it exits. `timings` also sends a server's page timings, but for the
+    routes in `untimed`. Only the first call that sets it up counts.
     """
     global _reporter
 
@@ -140,6 +148,14 @@ def configure(
     if job:
         atexit.register(flush)
     _reporter = reporter
+    if timings and not job:
+        try:
+            from ._timings import Timer
+
+            timed = _connect(dsn.strip(), f"{service}@{version}", environment)
+            reporter.timer = Timer(timed, tags, untimed)
+        except Exception as exc:
+            logger.warning("Sentry timings are off: %s", type(exc).__name__)
     return True
 
 
@@ -165,16 +181,36 @@ def _connect(dsn: str, release: str, environment: str) -> Any:
 
 
 def flush(timeout_millis: int = 5_000) -> None:
-    """Send what is buffered, within `timeout_millis`. Never raises."""
+    """Send what is buffered, errors first, within `timeout_millis`. Never raises."""
+    deadline = time.monotonic() + timeout_millis / 1000
+    _flush_errors(timeout_millis / 1000)
+    if _reporter and _reporter.timer:
+        with suppress(Exception):
+            _reporter.timer.flush(max(0, deadline - time.monotonic()))
+
+
+def _flush_errors(seconds: float) -> None:
     if _reporter:
         with suppress(Exception):
-            _reporter.client.flush(timeout_millis / 1000)
+            _reporter.client.flush(seconds)
+
+
+def page() -> Page | None:
+    """For appkit.headers: start timing a request, if timings are on."""
+    with suppress(Exception):
+        return _reporter.timer.start() if _reporter and _reporter.timer else None
+    return None
 
 
 def crashed(exc: Exception, route: str) -> None:
     """For appkit.headers: report what broke a request whose response had already started."""
     if _reporter:
         _reporter.uncaught(exc, "asgi", route)
+
+
+def known_method(method: str) -> str:
+    """`method`, unless the caller made it up."""
+    return method if method in _METHODS else "another method"
 
 
 def watch() -> list[bool]:
@@ -210,7 +246,7 @@ def _flush_in_turn() -> None:
     deadline = time.monotonic() + _WAIT_SECONDS + 0.1
     if _turn.acquire(timeout=_WAIT_SECONDS):
         try:
-            flush(max(0, int((deadline - time.monotonic()) * 1000)))
+            _flush_errors(max(0, deadline - time.monotonic()))
         finally:
             _turn.release()
 
@@ -237,6 +273,7 @@ class _Reporter:
 
     def __init__(self, client: Any, own: set[str], tags: dict[str, str]) -> None:
         self.client = client
+        self.timer: Timer | None = None
         # `python -m` runs the app's module under this name.
         self._own = {*own, "__main__"}
         self._tags = tags
@@ -283,6 +320,8 @@ class _Reporter:
                 kind, cause = (*kind, name), _cause(values)
             if not self._within_cap(kind, cause):
                 return
+            if self.timer and (trace := self.timer.trace()):
+                fields["contexts"] = {"trace": trace}
             sent = self.client.capture_event(fields | {"tags": self._tags})
             if sent and (unsent := _unsent.get()) is not None:
                 unsent.append(True)

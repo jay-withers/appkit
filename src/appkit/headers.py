@@ -28,8 +28,6 @@ STATIC_HEADERS = {
     "Cross-Origin-Embedder-Policy": "require-corp",
 }
 
-_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
-
 
 def content_security_policy(nonce: str, form_action: tuple[str, ...] = ()) -> str:
     return "; ".join(
@@ -77,6 +75,8 @@ def install(app: FastAPI) -> None:
 class _SendErrors:
     """Sends a request's errors before its response ends, as Cloud Run then takes the CPU away.
 
+    Its timing, if timings are on, goes without the response waiting.
+
     Also reports what breaks after the response started, which the handler above never sees.
     """
 
@@ -88,27 +88,49 @@ class _SendErrors:
             await self.app(scope, receive, send)
             return
         unsent = sentry.watch()
+        page = sentry.page()
 
         async def send_errors_first(message: Message) -> None:
             # Before each message, as the client may have the whole response before the last.
             if unsent:
                 await sentry.sent(unsent)
+            if page:
+                page.answering(message)
             await send(message)
+            if page and page.ended:
+                finish()
+
+        def finish() -> None:
+            if page:
+                page.finish(_method(scope), _template(scope) or _plain_template(scope))
 
         try:
             await self.app(scope, receive, send_errors_first)
         except Exception as exc:
             sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
             raise
+        finally:
+            finish()
 
 
 def _method(scope: Scope) -> str:
-    return scope["method"] if scope["method"] in _METHODS else "another method"
+    return sentry.known_method(scope["method"])
 
 
 def _route(scope: Scope) -> str:
-    """The matched route's template, as the path itself can hold personal data."""
+    return _template(scope) or "(route unknown)"
+
+
+def _template(scope: Scope) -> str:
+    """The matched route's template, or "", as the path itself can hold personal data."""
     # An included router's route has its path without the prefix; FastAPI's context has both.
     included = scope.get("fastapi", {}).get("effective_route_context")
     route = scope.get("route")
-    return getattr(included, "path", "") or getattr(route, "path", "") or "(route unknown)"
+    return getattr(included, "path", "") or getattr(route, "path", "")
+
+
+def _plain_template(scope: Scope) -> str:
+    """The same for a Starlette `Route`, such as /mcp's, which FastAPI doesn't name."""
+    routes = getattr(scope.get("router"), "routes", ())
+    found = (route for route in routes if getattr(route, "endpoint", None) is scope.get("endpoint"))
+    return getattr(next(found, None), "path", "") if "endpoint" in scope else ""
