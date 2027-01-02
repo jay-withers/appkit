@@ -21,7 +21,7 @@ and each app picks it up with a version bump.
 | `appkit.restore` | The way back from that copy: one command turns downloaded backups into the app's local files (see [Restoring a backup](#restoring-a-backup)): `Restore(files, remote=)`, with `run` | `backup` |
 | `appkit.integrity` | Does a stored document survive this code's rewrite (`roundtrip`), and pass the app's own consistency `check`? `require` raises `IntegrityError`, naming JSON paths but never values | none |
 | `appkit.selfcheck` | The post-deploy check loop, plus secret, backup and integrity checks | none |
-| `appkit.sentry` | Errors, and only errors, sent to Sentry with no message text or request data (see [Sentry](#sentry)): `configure(service=, version=, cloud=, environment=, dsn=, loggers=, job=)` and `flush()` | `sentry` |
+| `appkit.sentry` | Errors, and page timings if the app asks, sent to Sentry with no message text or request data (see [Sentry](#sentry)): `configure(service=, version=, cloud=, environment=, dsn=, loggers=, job=, timings=, untimed=)` and `flush()` | `sentry` |
 | `appkit.testing` | Browser tests: `live_server` runs the app on a free port, `log_in` signs in through `/login`, `watch_console` collects console errors (a CSP block is one), and `require_browser` skips without Chromium locally but fails under CI. In the app's dev extra, not its runtime | `e2e` |
 
 Each app keeps what is really its own: its `Settings` class, its list of
@@ -270,8 +270,9 @@ def create_app() -> FastAPI:
 
 ## Sentry
 
-`appkit.sentry` sends an app's errors to [Sentry](https://sentry.io), and nothing
-else: no traces, sessions, profiles, logs, metrics or client reports.
+`appkit.sentry` sends an app's errors to [Sentry](https://sentry.io) and, if the app
+asks, how long its pages took ([Page timings](#page-timings)). Nothing else goes: no
+sessions, profiles, logs, metrics or client reports.
 
 ```python
 from appkit import sentry
@@ -287,7 +288,7 @@ sentry.configure(
 )
 ```
 
-An event is made by:
+An error event is made by:
 
 - a line logged at ERROR or above by the named loggers, their children or appkit's.
   `appkit.headers` logs every crashed request, so install it.
@@ -299,7 +300,7 @@ One exception makes one event, however often it is logged or raised again with
 `raise ... from` within a minute. Refused requests (4xx), probes, cancelled requests and callers
 that hang up make none.
 
-What leaves, all of it on the allowlist in `_ALLOWED`:
+What an error sends, all of it on the allowlist in `_ALLOWED`:
 
 - the service, version (the release, `my-app@v1.2.3`), environment, cloud and job
 - the time, level, logger name and, for a request, its method and route template
@@ -307,7 +308,8 @@ What leaves, all of it on the allowlist in `_ALLOWED`:
 - a logged line's template without its arguments (`write failed: %s`)
 - the type of an exception, its causes and any group's members, and for each stack
   frame the module, function, file and line
-- an event ID, and the SDK's name and version
+- an event ID, the SDK's name and version and, with page timings on, the random ID of
+  the page's trace
 
 Exception messages, arguments, `extra` fields, local variables, source lines and
 everything about the request and the machine stay behind.
@@ -320,7 +322,7 @@ everything about the request and the machine stay behind.
   errors together.
 - Don't name `uvicorn.error`: it logs a failed startup's traceback, message
   included, as text.
-- Each process sends at most 20 events an hour, and 10 from one log line
+- Each process sends at most 20 errors an hour, and 10 from one log line
   (the same logger, template, route and exception type) and 5 of those with the same
   cause, as the free plan has 5,000 a month. The rest are only in the app's own logs.
 - With an empty `dsn`, `configure` returns False and nothing is set up, so
@@ -332,6 +334,58 @@ everything about the request and the machine stay behind.
   as a background task or a streamed body, can go late.
 - What is buffered is sent as a process with a `job` exits, for up to 5 seconds. Anything
   else, such as a server at the end of its lifespan, calls `sentry.flush()` itself.
+
+### Page timings
+
+Off unless a server passes `timings=True`, and to turn them off again, remove it. They
+need `appkit.headers`, and a process with a `job` sends none.
+
+```python
+sentry.configure(
+    ...,
+    timings=True,
+    untimed=["/takeover"],  # route templates to leave out, besides those below
+)
+```
+
+Each page is one Sentry transaction, and each HTTP request it waited on is a span. What
+leaves, all of it on the allowlist in `_timings._ALLOWED`:
+
+- the page's method and route template, status code, start and duration
+- each call's method, host, start, duration, and status code or exception type. A
+  connection that never opened has the method `CONNECT`
+- how many calls were left out, past the first 50
+- the service, version, environment and cloud, random IDs, and the SDK's name and version
+
+Paths, queries, ports, credentials, headers, cookies, bodies and addresses of callers
+stay behind.
+
+- **Hosts are sent as they are.** An app that calls a host named after a person, or one
+  with a token in its name, must not turn timings on until appkit can map such names.
+- **A page's time ends when the first of its body is ready to send.** For an ordinary
+  page that is all of it. A streamed answer counts only to its first words, so a slow
+  stream after that doesn't show. Background tasks don't count. The wait to send an
+  error (above) does, as the visitor waited too. One that breaks before its first words
+  is an error, with the status code the caller was sent.
+- Not timed: requests that match no route, mounted static files, `/health`, `/healthz`,
+  `/ready`, `/readyz`, `/favicon.ico`, `/icon.svg`, `/icons/{name}`, `/manifest.json` and
+  the sign-in callbacks.
+- Calls are counted from `requests`, `urllib3`, `urllib.request`, `http.client` and what is
+  built on them (google-auth, google-cloud-storage, the Azure SDKs), and from `httpx`. A
+  call lasts until its body has been read, and one that times out or is cut off there has
+  the exception's type beside its status code. An httpx call lasts only until its headers
+  arrive, so neither shows for its body.
+  gRPC (Secret Manager), aiohttp and curl_cffi aren't counted, nor is the first call of a
+  page that is itself what imports httpx.
+- Calls from `def` routes and `asyncio.to_thread` count. A thread or `ThreadPoolExecutor`
+  the app starts itself needs `contextvars.copy_context().run` around its work.
+- A page that waits for another's work, such as a shared cache being filled, is slow with
+  no call to show for it.
+- Each process sends at most 1,500 pages and calls an hour, as the free plan's 5 million a
+  month is shared. This is apart from the errors' cap.
+- No response waits for its timing. On Cloud Run one can go late, with the next request or
+  at `sentry.flush()`, which sends errors first. Timings have a connection of their own,
+  so they never queue ahead of an error.
 
 ## Developing
 

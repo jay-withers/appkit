@@ -12,7 +12,7 @@ passcode gate (`passcode`), Google or Microsoft sign-in beside it
 read-only MCP server and its bearer-token gate
 (`mcp`), secret resolution (`keyvault` for Key Vault,
 `secretmanager` for Google Secret Manager), the nightly R2
-backup (`backup`) and the restore from it (`restore`), the selfcheck loop (`selfcheck`), errors to Sentry (`sentry`) and the browser-test helpers
+backup (`backup`) and the restore from it (`restore`), the selfcheck loop (`selfcheck`), errors and, if asked, page timings to Sentry (`sentry`, with the private `_timings`) and the browser-test helpers
 the apps' `tests/e2e/` use (`testing`). README.md has the table and
 how an app pins it. Built on template-repo-base, whose tooling notes follow.
 
@@ -145,3 +145,7 @@ them again.
 - `appkit.sentry` uses none of the SDK's integrations and never calls
   `sentry_sdk.init`: they add request data, local variables and breadcrumbs, and a
   global client would send whatever another library captures.
+- Page timings have a second Sentry client, so that an error never waits behind them or
+  loses its place in a full queue, and a rate limit on one doesn't stop the other.
+- `_timings` wraps library methods itself (`http.client`, `urllib3`, `httpx`): the SDK's
+  own hooks record URLs and need `sentry_sdk.init`.
