@@ -97,7 +97,7 @@ class _SendErrors:
             if page:
                 page.answering(message)
             await send(message)
-            if page and page.ended:
+            if page and page.answered:
                 finish()
 
         def finish() -> None:
@@ -108,6 +108,8 @@ class _SendErrors:
             await self.app(scope, receive, send_errors_first)
         except Exception as exc:
             sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
+            if page:
+                page.broke = True
             raise
         finally:
             finish()

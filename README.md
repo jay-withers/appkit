@@ -360,16 +360,21 @@ leaves, all of it on the allowlist in `_timings._ALLOWED`:
 Paths, queries, ports, credentials, headers, cookies, bodies and addresses of callers
 stay behind.
 
+- **Hosts are sent as they are.** An app that calls a host named after a person, or one
+  with a token in its name, must not turn timings on until appkit can map such names.
 - **A page's time ends when the first of its body is ready to send.** For an ordinary
   page that is all of it. A streamed answer counts only to its first words, so a slow
   stream after that doesn't show. Background tasks don't count. The wait to send an
-  error (above) does, as the visitor waited too.
+  error (above) does, as the visitor waited too. One that breaks before its first words
+  is an error, with the status code the caller was sent.
 - Not timed: requests that match no route, mounted static files, `/health`, `/healthz`,
   `/ready`, `/readyz`, `/favicon.ico`, `/icon.svg`, `/icons/{name}`, `/manifest.json` and
   the sign-in callbacks.
 - Calls are counted from `requests`, `urllib3`, `urllib.request`, `http.client` and what is
   built on them (google-auth, google-cloud-storage, the Azure SDKs), and from `httpx`. A
-  call lasts until its body has been read, but an httpx one only until its headers arrive.
+  call lasts until its body has been read, and one that times out or is cut off there has
+  the exception's type beside its status code. An httpx call lasts only until its headers
+  arrive, so neither shows for its body.
   gRPC (Secret Manager), aiohttp and curl_cffi aren't counted, nor is the first call of a
   page that is itself what imports httpx.
 - Calls from `def` routes and `asyncio.to_thread` count. A thread or `ThreadPoolExecutor`

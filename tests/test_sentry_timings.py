@@ -25,9 +25,10 @@ import pytest
 import requests
 import urllib3
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
+from starlette.background import BackgroundTask
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
@@ -679,7 +680,7 @@ def test_a_call_that_ends_after_its_page_is_cut_short(wire: Wire) -> None:
     assert page
     call = page.call("GET", "example.com")
     assert call
-    page.answering({"type": "http.response.body"})
+    page.answering({"type": "http.response.body", "body": b"ok"})
     time.sleep(0.01)
     call.answered(200)
     page.finish("GET", "/")
@@ -713,3 +714,122 @@ def test_a_tools_calls_are_counted(wire: Wire, upstream: str) -> None:
     [page] = timings(wire)
     assert page["transaction"] == "POST /mcp"
     assert [span["description"] for span in page["spans"]] == ["GET 127.0.0.1"]
+
+
+def test_a_stream_that_breaks_before_its_first_words_is_an_error(wire: Wire) -> None:
+    def body() -> Iterator[bytes]:
+        raise ValueError
+        yield b"never"
+
+    app = make_app()
+    app.get("/chat")(lambda: StreamingResponse(body()))
+    configure(timings=True)
+    with pytest.raises(ValueError):
+        TestClient(app).get("/chat")
+    [page], [event] = timings(wire), wire.events()
+    trace = page["contexts"]["trace"]
+    assert event["contexts"]["trace"]["trace_id"] == trace["trace_id"]
+    # The caller did get the 200.
+    assert (trace["status"], trace["data"]) == (
+        "internal_error",
+        {"http.response.status_code": 200},
+    )
+
+
+@pytest.fixture
+def broken_off() -> Iterator[Callable[[bytes, bool], str]]:
+    """The URL of a server that sends only part of an answer, then stalls or hangs up."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def serve(answer: bytes, stall: bool) -> str:
+            def once() -> None:
+                connection, _ = server.accept()
+                with connection:
+                    connection.recv(65536)
+                    connection.sendall(b"HTTP/1.1 200 OK\r\n" + answer)
+                    if stall:
+                        connection.settimeout(5)
+                        connection.recv(1)
+
+            threading.Thread(target=once, daemon=True).start()
+            return f"http://127.0.0.1:{server.getsockname()[1]}/"
+
+        yield serve
+
+
+def read_with_urllib(url: str) -> None:
+    with urllib.request.urlopen(url, timeout=0.3) as response:  # noqa: S310
+        response.read()
+
+
+def read_with_requests(url: str) -> None:
+    requests.get(url, timeout=0.3)
+
+
+@pytest.mark.parametrize("read", [read_with_urllib, read_with_requests])
+@pytest.mark.parametrize("stall", [True, False])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"Content-Length: 9\r\n\r\nhalf",
+        b"Transfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n",
+        b"Transfer-Encoding: chunked\r\n\r\n9\r\nhalf",
+    ],
+)
+def test_a_call_whose_body_breaks_off_is_an_error(
+    wire: Wire,
+    broken_off: Callable[[bytes, bool], str],
+    read: Callable[[str], None],
+    stall: bool,
+    answer: bytes,
+) -> None:
+    seen: list[str] = []
+
+    def call() -> None:
+        try:
+            read(broken_off(answer, stall))
+        except Exception as exc:
+            seen.append(type(exc).__name__)
+
+    [span] = spans(wire, call)
+    assert len(seen) == 1
+    assert span["status"] == "internal_error"
+    assert span["data"]["http.response.status_code"] == 200
+    assert span["data"]["error.type"]
+    assert (took(span) > 0.25) is stall
+
+
+def test_reading_a_refusals_body_is_not_an_error_of_its_own(wire: Wire, upstream: str) -> None:
+    [span] = spans(wire, lambda: open_url(f"{upstream}/missing/"))
+    assert span["data"]["http.response.status_code"] == 404
+    assert "error.type" not in span["data"]
+
+
+def test_an_error_after_the_page_has_no_trace(wire: Wire) -> None:
+    app = make_app()
+
+    @app.get("/")
+    def home(tasks: BackgroundTasks) -> None:
+        tasks.add_task(logging.getLogger("shop").error, "failed")
+
+    configure(timings=True)
+    TestClient(app).get("/")
+    [event] = wire.events()
+    assert "contexts" not in event
+
+
+def test_a_task_that_fails_after_an_empty_answer_leaves_the_page_as_it_was(wire: Wire) -> None:
+    def task() -> None:
+        raise ValueError
+
+    app = make_app()
+
+    @app.get("/")
+    def home() -> RedirectResponse:
+        return RedirectResponse("/login", 303, background=BackgroundTask(task))
+
+    configure(timings=True)
+    with pytest.raises(ValueError):
+        TestClient(app, follow_redirects=False).get("/")
+    [page] = timings(wire)
+    assert page["contexts"]["trace"]["status"] == "ok"

@@ -113,7 +113,7 @@ class Timer:
     def trace(self) -> dict[str, str] | None:
         """What ties an error to the page it happened in."""
         page = _page.get()
-        return page.trace if page else None
+        return page.trace if page and not page.answered else None
 
     def send(self, fields: dict[str, Any]) -> None:
         if not self._within_cap(1 + len(fields["spans"])):
@@ -156,6 +156,8 @@ class Page:
         self._timer = timer
         self.trace = {"trace_id": uuid.uuid4().hex, "span_id": uuid.uuid4().hex[:16]}
         self._status = 0
+        self._empty = False
+        self.answered = self.broke = False
         self._sent = False
         # The wall clock can jump, so it only places the page in the day.
         self._wall, self._began = time.time(), time.perf_counter()
@@ -167,8 +169,12 @@ class Page:
         """Note what is about to be sent to the caller."""
         if message["type"] == "http.response.start":
             self._status = message["status"]
+            nothing = (b"content-length", b"0") in message.get("headers", ())
+            self._empty = nothing or self._status in (204, 304)
         elif self.ended is None:
             self.ended = time.perf_counter()
+            # Starlette ends a stream that broke with an empty body too, and only then raises.
+            self.answered = self._empty or bool(message.get("body"))
 
     def call(self, method: str, host: str) -> Call | None:
         """Start timing a call the page waits on."""
@@ -193,6 +199,11 @@ class Page:
             logger.warning("a timing was not sent to Sentry: %s", type(failure).__name__)
 
     def _send(self, name: str) -> None:
+        outcome = _outcome(self._status)
+        if self.broke and not self.answered:
+            outcome = "internal_error"
+        elif self.ended is None:
+            outcome = "cancelled"
         self.ended = ended = self.ended or time.perf_counter()
         self._timer.send(
             {
@@ -202,7 +213,7 @@ class Page:
                 "timestamp": self._at(ended),
                 "contexts": {
                     "trace": self.trace
-                    | {"op": "http.server", "status": _outcome(self._status)}
+                    | {"op": "http.server", "status": outcome}
                     | {
                         "data": _known(
                             {
@@ -307,6 +318,11 @@ def _reading(response: Any) -> Call | None:
     return response.__dict__.pop(_CALL, None)
 
 
+def _body(response: Any, *args: Any, **kwargs: Any) -> Call | None:
+    # urllib3's response holds http.client's.
+    return getattr(response, "_original_response", response).__dict__.get(_CALL)
+
+
 def _read(call: Call, result: Any) -> None:
     call.ended = time.perf_counter()
 
@@ -373,6 +389,13 @@ _unmeasured = [
     ("http.client", "HTTPConnection", "getresponse", _around(_getting, _got)),
     # What http.client calls once a body has been read to its end.
     ("http.client", "HTTPResponse", "_close_conn", _around(_reading, _read)),
+    *[
+        ("http.client", "HTTPResponse", method, _around(_body))
+        for method in ("read", "read1", "readinto", "readline", "_safe_read")
+    ],
+    # urllib3 finds some cut-off bodies itself, and reads the sizes of chunks past http.client.
+    ("urllib3.response", "HTTPResponse", "read", _around(_body)),
+    ("urllib3.response", "HTTPResponse", "_update_chunk_length", _around(_body)),
     ("urllib3.connection", "HTTPConnection", "connect", _around(_connecting)),
     ("urllib3.connection", "HTTPSConnection", "connect", _around(_connecting)),
     *[
