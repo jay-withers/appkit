@@ -326,9 +326,12 @@ everything about the request and the machine stay behind.
 - With an empty `dsn`, `configure` returns False and nothing is set up, so
   development and tests need no settings. It never raises: a bad DSN or a missing SDK
   is a warning. A DSN Sentry refuses is silent, so check with a test error.
-- Sending is on a thread of its own, so a slow or dead Sentry delays nothing. What is
-  buffered is sent as a process with a `job` exits, for up to 5 seconds. Anything else,
-  such as a server at the end of its lifespan, calls `sentry.flush()` itself.
+- With `appkit.headers` installed, a response waits up to 2 seconds for its own
+  request's errors to go, as Cloud Run takes the CPU away once it has ended. After a wait
+  that ran out, none waits for a minute. What breaks once the response has started, such
+  as a background task or a streamed body, can go late.
+- What is buffered is sent as a process with a `job` exits, for up to 5 seconds. Anything
+  else, such as a server at the end of its lifespan, calls `sentry.flush()` itself.
 
 ## Developing
 

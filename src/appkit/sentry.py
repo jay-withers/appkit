@@ -15,6 +15,7 @@ import traceback
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import PurePath
 from types import FrameType, TracebackType
 from typing import TYPE_CHECKING, Any
@@ -80,9 +81,16 @@ _NOT_ERRORS = {"CancelledError", "ClientDisconnect", "KeyboardInterrupt", "Syste
 _REPORTED = "_appkit_reported"
 _REPORTED_SECONDS = 60
 
+# How long a response waits for its errors to go, and how long none do after one waited in vain.
+_WAIT_SECONDS = 2.0
+_NO_WAIT_SECONDS = 60
+
 logger = logging.getLogger(__name__)
 
 _reporter: _Reporter | None = None
+_unsent: ContextVar[list[bool] | None] = ContextVar("appkit_unsent", default=None)
+_no_wait_until = -math.inf
+_turn = threading.Lock()
 
 
 def configure(
@@ -169,6 +177,44 @@ def crashed(exc: Exception, route: str) -> None:
         _reporter.uncaught(exc, "asgi", route)
 
 
+def watch() -> list[bool]:
+    """For appkit.headers: what fills when this request, or what it starts, makes an event."""
+    unsent: list[bool] = []
+    _unsent.set(unsent)
+    return unsent
+
+
+async def sent(unsent: list[bool]) -> None:
+    """For appkit.headers: wait a moment for a request's events to go. Never raises."""
+    global _no_wait_until
+
+    unsent.clear()
+    if not _reporter or time.monotonic() < _no_wait_until:
+        return
+    import anyio.to_thread
+
+    # A limiter of its own, as the app's worker threads can all be busy.
+    alone = anyio.CapacityLimiter(1)
+    with suppress(Exception), anyio.move_on_after(_WAIT_SECONDS) as wait:
+        await anyio.to_thread.run_sync(_flush_in_turn, abandon_on_cancel=True, limiter=alone)
+    if wait.cancelled_caught:
+        _no_wait_until = time.monotonic() + _NO_WAIT_SECONDS
+
+
+def _flush_in_turn() -> None:
+    """Flush, or give up soon after the response that waited has.
+
+    The SDK's flushes queue for its lock whatever their timeouts, which would hold up the one
+    at shutdown.
+    """
+    deadline = time.monotonic() + _WAIT_SECONDS + 0.1
+    if _turn.acquire(timeout=_WAIT_SECONDS):
+        try:
+            flush(max(0, int((deadline - time.monotonic()) * 1000)))
+        finally:
+            _turn.release()
+
+
 def _hook_uncaught(reporter: _Reporter) -> None:
     """Report what ends the process or a thread, after it is printed as before."""
     print_uncaught, print_in_thread = sys.excepthook, threading.excepthook
@@ -238,6 +284,8 @@ class _Reporter:
             if not self._within_cap(kind, cause):
                 return
             sent = self.client.capture_event(fields | {"tags": self._tags})
+            if sent and (unsent := _unsent.get()) is not None:
+                unsent.append(True)
             if sent and exc is not None:
                 # A class can refuse new attributes.
                 with suppress(Exception):

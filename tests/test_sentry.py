@@ -11,10 +11,12 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import anyio.to_thread
 import pytest
 import urllib3
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
@@ -22,9 +24,9 @@ from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from sentry_sdk.transport import HttpTransport
 
-from appkit import headers, health, sentry
+from appkit import headers, health, mcp, sentry
 
-NAMES = ("shop", "shop.api", "appkit")
+NAMES = ("shop", "shop.api", "appkit", "mcp.server.mcpserver")
 DSN = "https://0123456789abcdef@o1.ingest.de.sentry.io/42"
 
 
@@ -72,6 +74,7 @@ def reset(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(sys, "excepthook", lambda *args: None)
     monkeypatch.setattr(threading, "excepthook", lambda args: None)
     before = {name: list(logging.getLogger(name).handlers) for name in NAMES}
+    monkeypatch.setattr(sentry, "_no_wait_until", 0.0, raising=False)
     yield
     for name, handlers in before.items():
         logging.getLogger(name).handlers = handlers
@@ -542,7 +545,161 @@ def test_a_dead_endpoint_raises_nothing(
     assert caplog.messages == ["unhandled error on POST /orders/{order}"]
 
 
-def test_a_hanging_endpoint_delays_neither_a_request_nor_a_flush_past_its_limit(
+async def _get(app: FastAPI, path: str, seen: Callable[[dict[str, Any]], None]) -> None:
+    """One request, showing `seen` each message as the server would get it."""
+
+    requests = [{"type": "http.request", "body": b"", "more_body": False}]
+
+    async def receive() -> dict[str, Any]:
+        if not requests:
+            await asyncio.sleep(30)
+        return requests.pop()
+
+    async def send(message: Any) -> None:
+        seen(message)
+
+    scope = {"type": "http", "method": "GET", "path": path, "query_string": b"", "headers": []}
+    await app(scope, receive, send)
+
+
+@pytest.mark.parametrize("path", ["/crashed", "/logged", "/empty"])
+def test_an_error_is_sent_before_its_response_starts(wire: Wire, path: str) -> None:
+    """Cloud Run stops giving an app CPU as soon as it has answered."""
+    app = FastAPI()
+    headers.install(app)
+
+    @app.get("/crashed")
+    def crashed() -> None:
+        raise ValueError
+
+    @app.get("/logged")
+    def logged() -> dict[str, int]:
+        logging.getLogger("shop").error("failed")
+        return {"a": 1}
+
+    @app.get("/empty", status_code=204)
+    def empty() -> None:
+        logging.getLogger("shop").error("failed")
+
+    def slow() -> int:
+        time.sleep(0.2)
+        return 200
+
+    sent_by: list[int] = []
+    wire.answer = slow
+    configure()
+    asyncio.run(_get(app, path, lambda message: sent_by.append(len(wire.bodies))))
+    assert sent_by[0] == 1
+    assert len(wire.events()) == 1
+
+
+def test_a_crashed_tools_error_is_sent_before_its_answer(
+    wire: Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lookup() -> str:
+        raise ValueError
+
+    manager = mcp.session_manager("demo", instructions="A demo.", tools=[lookup])
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        async with manager.run():
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+    headers.install(app)
+    app.mount("/mcp", mcp.BearerGate(manager.handle_request, lambda: "token"))
+    waited: list[int] = []
+    wait = sentry.sent
+
+    async def sent(unsent: list[bool]) -> None:
+        await wait(unsent)
+        waited.append(len(wire.bodies))
+
+    monkeypatch.setattr(sentry, "sent", sent)
+    configure(loggers=["shop", "mcp.server.mcpserver"])
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lookup"}}
+    with TestClient(app) as client:
+        response = client.post(
+            "/mcp/",
+            json=call,
+            headers={"Authorization": "Bearer token", "Accept": "application/json"},
+        )
+    assert response.status_code == 200, response.text
+    assert waited == [1]
+
+
+def test_a_response_waits_only_for_its_own_errors(wire: Wire) -> None:
+    app = FastAPI()
+    headers.install(app)
+
+    @app.get("/fine")
+    def fine() -> None: ...
+
+    release = threading.Event()
+    wire.answer = lambda: 200 if release.wait(30) else 500
+    configure()
+    logging.getLogger("shop").error("from a thread of the app's own")
+    started = time.monotonic()
+    assert TestClient(app).get("/fine").status_code == 200
+    assert time.monotonic() - started < 1
+    release.set()
+    assert len(wire.events()) == 1
+
+
+def test_a_wait_that_cannot_start_does_not_break_the_response(
+    wire: Wire, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_thread(*args: Any, **options: Any) -> None:
+        raise RuntimeError("can't start new thread")
+
+    configure()
+    monkeypatch.setattr(anyio.to_thread, "run_sync", no_thread)
+    response = client.post("/orders/1")
+    assert response.status_code == 500
+    assert "Content-Security-Policy" in response.headers
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_errors_at_once_wait_together_and_need_no_free_worker(wire: Wire, busy: bool) -> None:
+    app = FastAPI()
+    headers.install(app)
+    release = threading.Event()
+
+    @app.get("/{number}")
+    async def logged(number: int) -> dict[str, int]:
+        logging.getLogger("shop").error("failed")
+        return {"a": 1}
+
+    async def timed(number: int) -> float:
+        await asyncio.sleep(number / 10)
+        started = time.monotonic()
+        await _get(app, f"/{number}", lambda message: None)
+        return time.monotonic() - started
+
+    async def all_at_once() -> tuple[list[float], float]:
+        workers = anyio.to_thread.current_default_thread_limiter()
+        if busy:
+            workers.total_tokens = 1
+            await workers.acquire()
+        try:
+            async with asyncio.timeout(8):
+                waits = await asyncio.gather(*[timed(number) for number in range(4)])
+            started = time.monotonic()
+            sentry.flush(300)
+            return waits, time.monotonic() - started
+        finally:
+            release.set()
+
+    wire.answer = lambda: 200 if release.wait(30) else 500
+    configure()
+    waits, flush = asyncio.run(all_at_once())
+    assert max(waits) < 2.8
+    assert flush < 1.5
+    assert len(wire.events()) == 4
+
+
+def test_a_hanging_endpoint_delays_one_response_and_a_flush_only_to_their_limits(
     wire: Wire, client: TestClient
 ) -> None:
     release = threading.Event()
@@ -552,7 +709,7 @@ def test_a_hanging_endpoint_delays_neither_a_request_nor_a_flush_past_its_limit(
         started = time.monotonic()
         for _ in range(3):
             assert client.post("/orders/1").status_code == 500
-        assert time.monotonic() - started < 2
+        assert 1.9 < time.monotonic() - started < 3.5
         started = time.monotonic()
         sentry.flush(300)
         assert 0.2 < time.monotonic() - started < 2

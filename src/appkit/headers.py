@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import PlainTextResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import sentry
 
@@ -71,21 +71,34 @@ def install(app: FastAPI) -> None:
         response.headers["Content-Security-Policy"] = content_security_policy(nonce, form_action)
         return response
 
-    app.add_middleware(_LateCrashes)
+    app.add_middleware(_SendErrors)
 
 
-class _LateCrashes:
-    """Reports what breaks after the response started, which the handler above never sees."""
+class _SendErrors:
+    """Sends a request's errors before its response ends, as Cloud Run then takes the CPU away.
+
+    Also reports what breaks after the response started, which the handler above never sees.
+    """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+        unsent = sentry.watch()
+
+        async def send_errors_first(message: Message) -> None:
+            # Before each message, as the client may have the whole response before the last.
+            if unsent:
+                await sentry.sent(unsent)
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_errors_first)
         except Exception as exc:
-            if scope["type"] == "http":
-                sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
+            sentry.crashed(exc, f"{_method(scope)} {_route(scope)}")
             raise
 
 
